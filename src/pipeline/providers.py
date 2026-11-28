@@ -25,6 +25,13 @@ from src.observability import build_traced_openai_client, typed_traceable
 from src.pipeline.models import Language
 from src.pipeline.retry import AsyncRetryTransport, with_retries
 
+# Explicit client timeouts. The Temporal step timeouts are sized above them
+# (tests/workshop/temporal/test_step_timeouts.py), so a step never times out
+# while its provider may still be generating and billing.
+# The OpenAI SDK's own default, made explicit: 600 s to read, 5 s to connect.
+TEXT_TIMEOUT = httpx.Timeout(600.0, connect=5.0)
+NARRATION_TIMEOUT = httpx.Timeout(120.0)
+
 
 def build_model(
     model_id: str, settings: Settings, *, http_client: httpx.AsyncClient | None = None
@@ -45,13 +52,16 @@ def build_model(
     if http_client is None:
         http_client = DefaultAsyncHttpxClient(transport=AsyncRetryTransport())
     if settings.langsmith_tracing:
-        client = build_traced_openai_client(settings, http_client=http_client, max_retries=0)
+        client = build_traced_openai_client(
+            settings, http_client=http_client, max_retries=0, timeout=TEXT_TIMEOUT
+        )
     else:
         client = AsyncOpenAI(
             base_url=settings.openrouter_base_url,
             api_key=settings.openrouter_api_key.get_secret_value(),
             http_client=http_client,
             max_retries=0,
+            timeout=TEXT_TIMEOUT,
         )
     return OpenAIChatModel(model_id, provider=OpenRouterProvider(openai_client=client))
 
@@ -90,7 +100,7 @@ class NarrationClient:
             base_url=settings.openrouter_base_url,
             headers={"Authorization": f"Bearer {settings.openrouter_api_key.get_secret_value()}"},
             transport=with_retries(transport),
-            timeout=120.0,
+            timeout=NARRATION_TIMEOUT,
         )
 
     def __repr__(self) -> str:

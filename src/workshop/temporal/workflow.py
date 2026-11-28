@@ -49,8 +49,14 @@ with workflow.unsafe.imports_passed_through():
     from src.workshop.temporal.retries import STEP_RETRY_POLICY
 
 WORKFLOW_EXECUTION_TIMEOUT = timedelta(hours=2)
+# A provider step's start-to-close timeout is the whole run's: Temporal retries
+# a StartToClose timeout whatever the retry policy says, and a step timed out
+# while a request is in flight could be sent again and bill twice. With this
+# bound the workflow ends before a step could time out, and a step that hangs
+# is ended by its clients' own timeouts (a read timeout is never retried). A
+# dead worker is found by the heartbeat timeout; every provider step beats.
+_PROVIDER = WORKFLOW_EXECUTION_TIMEOUT
 _SHORT = timedelta(minutes=5)
-_LONG = timedelta(minutes=15)
 _HEARTBEAT = timedelta(seconds=60)
 _RECORD = timedelta(minutes=1)
 
@@ -68,9 +74,18 @@ FAILED_BEADS = {
     "narrate_prompts": "narrate",
     "stage": "assemble",
 }
-# Steps that buy many images or clips: a longer timeout, and a heartbeat.
-_LONG_STEPS = frozenset(
-    {"narrate_pages", "narrate_choice_labels", "illustrate", "judge_images", "narrate_prompts"}
+# Steps that call a provider: the run's timeout, and a heartbeat.
+PROVIDER_STEPS = frozenset(
+    {
+        "write",
+        "safety",
+        "revise",
+        "narrate_pages",
+        "narrate_choice_labels",
+        "illustrate",
+        "judge_images",
+        "narrate_prompts",
+    }
 )
 
 
@@ -183,13 +198,13 @@ class StoryRunWorkflow:
 
     async def _step(self, activity: Any, arg: Any) -> Any:
         name = activity.__name__
-        long = name in _LONG_STEPS
+        provider = name in PROVIDER_STEPS
         try:
             return await workflow.execute_activity_method(
                 activity,
                 arg,
-                start_to_close_timeout=_LONG if long else _SHORT,
-                heartbeat_timeout=_HEARTBEAT if long else None,
+                start_to_close_timeout=_PROVIDER if provider else _SHORT,
+                heartbeat_timeout=_HEARTBEAT if provider else None,
                 retry_policy=STEP_RETRY_POLICY,
             )
         except ActivityError as error:

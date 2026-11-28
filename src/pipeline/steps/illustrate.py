@@ -56,6 +56,9 @@ CARD_PROMPT = (
 
 STEP_NAME = "illustrate"
 
+# One image can take minutes; the Temporal illustrate step is sized above it.
+IMAGE_TIMEOUT = httpx.Timeout(300.0)
+
 # Images are stored as raw PNG bytes; store and load MUST use this same
 # suffix or every lookup misses and every re-run re-buys the image.
 IMAGE_SUFFIX = ".png"
@@ -103,7 +106,7 @@ class ImageClient:
             base_url=settings.openrouter_base_url,
             headers={"Authorization": f"Bearer {settings.openrouter_api_key.get_secret_value()}"},
             transport=with_retries(transport),
-            timeout=300.0,
+            timeout=IMAGE_TIMEOUT,
         )
 
     def __repr__(self) -> str:

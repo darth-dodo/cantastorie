@@ -296,7 +296,7 @@ class StoryActivities:
             shape=request.shape,
             run_nonce=run.run_id,
         )
-        with timed_step("write", shape=request.shape):
+        with _heartbeating(), timed_step("write", shape=request.shape):
             return write_story(
                 request.theme,
                 request.language,
@@ -313,7 +313,7 @@ class StoryActivities:
     def safety(self, check: SafetyCheck) -> GateResult:
         self._enter(check.run, "safety")
         story = check.story
-        with timed_step("safety", story_id=story.id, attempt=check.attempt):
+        with _heartbeating(), timed_step("safety", story_id=story.id, attempt=check.attempt):
             report = safety_gate(
                 story, self._settings, self._cache(story.id), model=self._providers.safety_model
             )
@@ -327,7 +327,10 @@ class StoryActivities:
     def revise(self, rewrite: ReviseInput) -> Story:
         self._enter(rewrite.run, "revise")
         story = rewrite.story
-        with timed_step("revise", story_id=story.id, failures=len(rewrite.failures)):
+        with (
+            _heartbeating(),
+            timed_step("revise", story_id=story.id, failures=len(rewrite.failures)),
+        ):
             return revise_story(
                 story,
                 rewrite.failures,
