@@ -53,7 +53,7 @@ A story run is several minutes of paid provider calls (text, two judges, narrati
 
 ### Current State
 
-- `generate_story` (`src/pipeline/generate.py`) runs `author_story` (write, safety gate, at most one revise, safety again), `narrate_pages` and `narrate_choice_labels`, `illustrate_safely` (illustrate, image safety, at most two redraws per image), `assemble_story`, the Italian `synthesize_utterances`, then `stage_story` to `pending/staged/{story-id}` in the private bucket.
+- `generate_story` (`src/pipeline/generate.py`) runs `author_story` (write, safety gate, then revise and safety again at most `MAX_REVISIONS` = 2 times before the story is rejected), `narrate_pages` and `narrate_choice_labels`, `illustrate_safely` (illustrate, image safety, at most two redraws per image), `assemble_story`, the Italian `synthesize_utterances`, then `stage_story` to `pending/staged/{story-id}` in the private bucket.
 - `run_step` in `src/pipeline/cache.py` is the checkpoint primitive: hash the inputs, return the cached bytes or produce and store them atomically.
 - Provider calls retry at the transport (`src/pipeline/retry.py`): at most three sends, only on 429/502/503/504 and connect failures, never on a plain 500 or a read timeout, because the provider may already be billing.
 - `RunRecord` (`src/workshop/records.py`) follows `queued -> running -> staged -> approved | rejected`, with `failed -> queued`. Saves are conditional on the record's ETag. Parents have a one-active-run cap and a daily cap; there is a global daily cap of 40 runs (`global_daily_run_cap`).
