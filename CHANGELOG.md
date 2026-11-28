@@ -1,3 +1,35 @@
+## v0.3.0 (2026-11-28)
+
+### Feat
+
+- **pipeline**: Temporal spike behind PIPELINE_ENGINE (#218)
+- **api**: enforce a Content-Security-Policy on every response, 500s included, with self-hosted fonts (#202)
+- **pipeline**: snapshot every manifest write and add a restore command (#201)
+- **api**: /health/ready gates Render on R2 readiness (#193)
+- **factory**: smoke check and /health/version (PR 5 of 5) (#143)
+- **factory**: skills and OpenSpec (PR 2 of 5) (#142)
+- **workshop**: service-wide daily run cap with alerts (H4, AI-506) (#131)
+- **i18n**: make Spanish neutral Latin American Spanish (AI-509) (#135)
+- **i18n**: add Hindi (hi) and Japanese (ja) to the language roster (AI-508) (#133)
+
+### Fix
+
+- every open bug Issue (#189, #186, #187, #208, #172, #181, #188) (#209)
+- **player**: shelf fade covers the captions again (#207)
+- **player**: captions paint above the tilted covers (#206)
+- **player**: two whole covers per row on every phone (#205)
+- **pipeline**: Marathi counts words against scaled limits; branching revise keeps its structure (#197)
+- **parent**: first sign-in only starts a new family; library names families by hash (#196)
+- **api**: pin the Clerk issuer, security headers, cross-origin POST check (M15, M16, M4, M30, AI-496) (rebased) (#139)
+- **review**: stream staged assets instead of reading them whole (#138)
+- **observability**: keep binary payloads out of LangSmith traces (#137)
+- **parent**: a second approve lands on Your stories, not a raw JSON page (#136)
+- **providers**: retry transient provider errors with backoff (M8, AI-495) (#128)
+- **player**: keyboard focus, page lang, dialog semantics, caption contrast, narrow-screen chevrons (AI-498) (#129)
+- **player**: resume branching stories at the next choice; dispose old playback on language switch (M28, M23, AI-494) (#127)
+- **forms**: offer theme plus optional premise and a shape to parents and the operator (AI-503) (#125)
+- **workshop**: stage each run under its own id and publish only reviewed bytes (H1, AI-493) (#124)
+
 ## v0.2.0 (2026-10-04)
 
 ### Feat
