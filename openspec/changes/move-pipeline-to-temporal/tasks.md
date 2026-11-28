@@ -34,6 +34,8 @@ Each test is written first and seen failing before the code that makes it pass. 
 - [ ] 3.4 Add `make dev-worker` (dev server plus worker) and document it in AGENTS.md's command table; verify it starts locally and a run started with the flag on completes against the dev server
 - [ ] 3.5 Document the worker, the namespace or server setup, the secrets and the `pending/cache/` lifecycle rule (`wrangler r2 bucket lifecycle add cantastorie-pending run-cache pending/cache/ --expire-days 14 -J eu`) in `docs/setup.md` and the FACTORY.md secrets table; verify the commands run as written or with `--help`
 
+- [ ] 3.6 Test first (review F4 on PR #220): a worker-stop test on `WorkflowEnvironment.start_local()` for the heartbeat-timeout path. Start a run on the real worker from 3.1, stop the worker during illustrate without letting the attempt finish, start a second worker on an empty disk, and check the dropped attempt is retried after its heartbeat timeout with no second text or narration call. The time-skipping test server freezes its clock while an attempt is outstanding, so `test_resume.py` models a failed attempt instead. Needs the dev server binary cached in CI like the test server, and a heartbeat timeout the test can shorten (passed in the workflow input or a worker setting, not a workflow constant); verify the test passes in CI before 5.1 spends a paid run
+
 ## 4. The workshop reads workflow state
 
 - [ ] 4.1 Test first: with the flag on, workshop submit, parent submit, retry of a failed run and run again record `engine=temporal` and start `story-run-{run_id}` instead of adding a background task; a second start for the same run is treated as success and starts nothing; verify in `tests/workshop/test_routes.py` and `tests/api/test_parent_pages.py`
