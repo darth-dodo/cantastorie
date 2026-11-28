@@ -574,3 +574,77 @@ def test_a_record_saved_before_failed_step_loads_without_one() -> None:
     data = record.model_dump(mode="json")
     data.pop("failed_step", None)
     assert RunRecord.model_validate(data).failed_step is None
+
+
+# Progress on the record (move-pipeline-to-temporal task 2.2): a Temporal run's
+# progress is read from its record, never from the worker's disk.
+
+
+def test_a_record_saved_before_engines_loads_as_inprocess_with_no_progress() -> None:
+    record = new_run("family-abc", REQUEST).advance("running")
+    data = record.model_dump(mode="json")
+    for field in ("engine", "current_step", "completed_steps"):
+        data.pop(field)
+    loaded = RunRecord.model_validate(data)
+    assert loaded.engine == "inprocess"
+    assert loaded.current_step is None
+    assert loaded.completed_steps == []
+    assert loaded.model_dump(exclude={"engine", "current_step", "completed_steps"}) == (
+        record.model_dump(exclude={"engine", "current_step", "completed_steps"})
+    )
+
+
+def test_a_new_run_records_the_engine_it_runs_on() -> None:
+    assert new_run("family-abc", REQUEST).engine == "inprocess"
+    assert new_run("family-abc", REQUEST, engine="temporal").engine == "temporal"
+    with pytest.raises(ValidationError):
+        RunRecord.model_validate(
+            {**new_run("family-abc", REQUEST).model_dump(mode="json"), "engine": "celery"}
+        )
+
+
+def test_entering_a_step_sets_current_and_completes_the_previous_one() -> None:
+    record = new_run("family-abc", REQUEST, engine="temporal").advance("running")
+
+    record = record.at_step("write")
+    assert (record.current_step, record.completed_steps) == ("write", [])
+    record = record.at_step("safety").at_step("narrate").at_step("narrate")
+    assert (record.current_step, record.completed_steps) == ("narrate", ["write", "safety"])
+
+
+def test_returning_to_a_step_already_done_does_not_list_it_twice() -> None:
+    record = new_run("family-abc", REQUEST, engine="temporal").advance("running")
+    record = record.at_step("write").at_step("safety").at_step("revise").at_step("safety")
+    assert record.current_step == "safety"
+    assert record.completed_steps == ["write", "safety", "revise"]
+
+
+def test_staging_completes_the_last_step_and_a_retry_starts_progress_clean() -> None:
+    record = new_run("family-abc", REQUEST, engine="temporal").advance("running")
+    record = record.at_step("write").at_step("assemble")
+
+    staged = record.advance("staged", story_id="story-1")
+    assert staged.current_step is None
+    assert staged.completed_steps == ["write", "assemble"]
+
+    failed = record.advance("failed", error="boom", failed_step="assemble")
+    assert failed.current_step == "assemble"
+    retried = failed.advance("queued")
+    assert (retried.current_step, retried.completed_steps, retried.engine) == (
+        None,
+        [],
+        "temporal",
+    )
+
+
+def test_progress_fields_round_trip_through_the_store(s3: S3Client) -> None:
+    store = RunStore(_settings(), client=s3)
+    record = new_run("family-abc", REQUEST, engine="temporal").advance("running").at_step("write")
+    store.save(record)
+    loaded = store.load("family-abc", record.id)
+    assert loaded is not None
+    assert (loaded.engine, loaded.current_step, loaded.completed_steps) == (
+        "temporal",
+        "write",
+        [],
+    )

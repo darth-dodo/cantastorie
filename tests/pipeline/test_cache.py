@@ -5,12 +5,16 @@ The cache is the substance of the **Plain Python pipeline** decision
 and re-running an unchanged story costs zero API calls.
 """
 
+from collections.abc import Iterator
 from pathlib import Path
 from threading import Barrier, Thread
 
+import boto3
 import pytest
+from moto import mock_aws
+from mypy_boto3_s3 import S3Client
 
-from src.pipeline.cache import ArtifactCache, cache_key, run_step
+from src.pipeline.cache import ArtifactCache, R2CacheTier, cache_key, run_step
 
 
 def test_cache_keys_are_stable_and_independent_of_input_ordering() -> None:
@@ -118,3 +122,92 @@ def test_store_uses_a_unique_temp_path_for_concurrent_writers(tmp_path: Path) ->
     assert not errors
     assert len(temp_paths) == 2
     assert temp_paths[0] != temp_paths[1]
+
+
+# The R2 tier (move-pipeline-to-temporal task 2.1): a retried activity on a new
+# container finds every artifact a finished step produced in the private
+# pending bucket, so it never re-buys one.
+
+PUBLIC_BUCKET = "cantastorie-published"
+PENDING_BUCKET = "cantastorie-pending"
+
+
+@pytest.fixture
+def s3() -> Iterator[S3Client]:
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket=PUBLIC_BUCKET)
+        client.create_bucket(Bucket=PENDING_BUCKET)
+        yield client
+
+
+def _tiered(root: Path, s3: S3Client) -> ArtifactCache:
+    return ArtifactCache(root / "story-1", remote=R2CacheTier(s3, PENDING_BUCKET))
+
+
+def _keys(s3: S3Client, bucket: str) -> list[str]:
+    return [obj["Key"] for obj in s3.list_objects_v2(Bucket=bucket).get("Contents", [])]
+
+
+def test_a_store_with_the_r2_tier_writes_local_and_the_pending_bucket(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    cache = _tiered(tmp_path, s3)
+
+    path = cache.store("illustrate", "abc", b"png-bytes", ".png")
+
+    assert path.read_bytes() == b"png-bytes"
+    assert _keys(s3, PENDING_BUCKET) == ["pending/cache/story-1/illustrate/abc.png"]
+    body = s3.get_object(Bucket=PENDING_BUCKET, Key="pending/cache/story-1/illustrate/abc.png")
+    assert body["Body"].read() == b"png-bytes"
+    assert _keys(s3, PUBLIC_BUCKET) == []
+
+
+def test_a_load_with_an_empty_local_folder_returns_the_r2_bytes_and_writes_local(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    _tiered(tmp_path / "first-container", s3).store("narrate", "k1", b"wav", ".wav")
+    fresh = _tiered(tmp_path / "second-container", s3)
+
+    assert fresh.load("narrate", "k1", ".wav") == b"wav"
+    assert (tmp_path / "second-container" / "story-1" / "narrate" / "k1.wav").read_bytes() == b"wav"
+
+
+def test_run_step_on_an_empty_disk_makes_no_provider_call_when_r2_holds_the_artifact(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    calls: list[str] = []
+
+    def produce() -> bytes:
+        calls.append("provider")
+        return b"story"
+
+    run_step(_tiered(tmp_path / "a", s3), "write", {"theme": "sea"}, produce)
+    again = run_step(_tiered(tmp_path / "b", s3), "write", {"theme": "sea"}, produce)
+
+    assert again == b"story"
+    assert calls == ["provider"]
+    assert _keys(s3, PUBLIC_BUCKET) == []
+
+
+def test_a_miss_in_both_tiers_returns_none(tmp_path: Path, s3: S3Client) -> None:
+    assert _tiered(tmp_path, s3).load("write", "missing") is None
+
+
+def test_ensure_local_restores_a_stored_file_from_r2_by_its_local_path(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    path = _tiered(tmp_path / "a", s3).store("narrate", "p1.opt0", b"label", ".wav")
+    fresh = _tiered(tmp_path / "b", s3)
+    restored = fresh.story_dir / path.relative_to(tmp_path / "a" / "story-1")
+
+    assert fresh.ensure_local(restored) is True
+    assert restored.read_bytes() == b"label"
+    assert fresh.ensure_local(fresh.story_dir / "narrate" / "never-stored.wav") is False
+
+
+def test_without_the_tier_the_cache_stays_local_only(tmp_path: Path, s3: S3Client) -> None:
+    cache = ArtifactCache(tmp_path / "story-1")
+    cache.store("write", "abc", b"data")
+    assert _keys(s3, PENDING_BUCKET) == []
+    assert cache.ensure_local(cache.story_dir / "write" / "abc.json") is True
