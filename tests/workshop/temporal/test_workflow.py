@@ -222,6 +222,9 @@ def test_a_gateway_error_on_narrate_retries_only_narrate(
         # The transport's three sends all see a 502; the activity's retry succeeds.
         return httpx.Response(502) if sent["count"] <= 3 else narration_handler(request)
 
+    # One clip at a time, so the first three sends are all the first page's.
+    bench.settings = bench.settings.model_copy(update={"pipeline_media_concurrency": 1})
+
     outcome = _run(loop, bench, ENGLISH, Fakes(narration=CountingTransport(flaky)))
 
     assert outcome.failure is None
