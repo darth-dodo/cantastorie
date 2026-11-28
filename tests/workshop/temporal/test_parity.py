@@ -19,8 +19,12 @@ from src.workshop.records import StoryRequest
 from tests.workshop.temporal.fakes import (
     BRANCHING_DRAFT,
     PENDING_BUCKET,
+    CountingTransport,
     Fakes,
     OutputModel,
+    image_report,
+    redrawing_image_handler,
+    safety_report,
     settings,
 )
 from tests.workshop.temporal.harness import env, harness, loop, s3  # noqa: F401
@@ -35,12 +39,25 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.temporal
 
 
-def _fakes(shape: str) -> Fakes:
-    return Fakes(write=OutputModel(BRANCHING_DRAFT)) if shape == "branching" else Fakes()
+def _fakes(shape: str, revise_and_redraw: bool) -> Fakes:
+    fakes = Fakes(write=OutputModel(BRANCHING_DRAFT)) if shape == "branching" else Fakes()
+    if revise_and_redraw:
+        # The first safety verdict fails once and the first judged image fails once.
+        fakes.safety = OutputModel(safety_report(failing=("no_romance",)), safety_report())
+        fakes.judge = OutputModel(image_report(failing=("calm",)), image_report())
+        fakes.images = CountingTransport(redrawing_image_handler())
+    return fakes
 
 
 @pytest.mark.parametrize(
-    ("language", "shape"), [("it", "linear"), ("en", "linear"), ("it", "branching")]
+    ("language", "shape", "revise_and_redraw"),
+    [
+        ("it", "linear", False),
+        ("en", "linear", False),
+        ("it", "branching", False),
+        # Review F6 on #220: the workflow holds both loops itself.
+        ("it", "linear", True),
+    ],
 )
 def test_both_engines_stage_byte_identical_story_json_under_the_same_id(
     loop: asyncio.AbstractEventLoop,  # noqa: F811
@@ -49,6 +66,7 @@ def test_both_engines_stage_byte_identical_story_json_under_the_same_id(
     tmp_path: Path,
     language: str,
     shape: str,
+    revise_and_redraw: bool,
 ) -> None:
     request = StoryRequest(
         theme="the_sleepy_sea",
@@ -59,7 +77,10 @@ def test_both_engines_stage_byte_identical_story_json_under_the_same_id(
     run_id = uuid.uuid4().hex
 
     inprocess_settings = settings(tmp_path / "inprocess")
-    fakes = _fakes(shape)
+    if revise_and_redraw:
+        # One picture at a time, so the redrawn picture is the same on both engines.
+        inprocess_settings = inprocess_settings.model_copy(update={"pipeline_media_concurrency": 1})
+    fakes = _fakes(shape, revise_and_redraw)
     inprocess_prefix = generate_story(
         request.theme,
         request.language,
@@ -81,10 +102,19 @@ def test_both_engines_stage_byte_identical_story_json_under_the_same_id(
     delete_staged_story(story_id, inprocess_settings, client=s3)
 
     bench = harness(env, tmp_path / "temporal", s3)
+    bench.settings = bench.settings.model_copy(
+        update={"pipeline_media_concurrency": inprocess_settings.pipeline_media_concurrency}
+    )
     run = bench.submit(request, run_id=run_id)
-    outcome = loop.run_until_complete(bench.run(run, _fakes(shape)))
+    temporal_fakes = _fakes(shape, revise_and_redraw)
+    outcome = loop.run_until_complete(bench.run(run, temporal_fakes))
 
     assert outcome.failure is None
+    if revise_and_redraw:
+        assert fakes.revise.calls == temporal_fakes.revise.calls == 1
+        assert outcome.scheduled.count("revise") == 1
+        assert outcome.scheduled.count("illustrate") == 2
+        assert len(fakes.images.requests) == len(temporal_fakes.images.requests)
     assert outcome.result == inprocess_prefix
     assert outcome.record.story_id == story_id
     temporal_json = s3.get_object(Bucket=PENDING_BUCKET, Key=f"{outcome.result}/{STORY_FILE}")[
