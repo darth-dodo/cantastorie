@@ -67,6 +67,8 @@ def test_a_step_lost_during_illustrate_resumes_on_an_empty_disk_without_rebuying
     tmp_path: Path,
 ) -> None:
     bench = harness(env, tmp_path, s3)
+    # One picture at a time: no other page thread writes while the disk is wiped.
+    bench.settings = bench.settings.model_copy(update={"pipeline_media_concurrency": 1})
     reached, release = threading.Event(), threading.Event()
     first_prompts: list[str] = []
 
