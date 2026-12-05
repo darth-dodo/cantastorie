@@ -33,7 +33,8 @@ from src.workshop.temporal.workflow import StoryRunWorkflow
 if TYPE_CHECKING:
     from temporalio.client import Client
 
-logger = logging.getLogger(__name__)
+# Named, not __name__: run with -m this module is __main__, outside the src.* loggers.
+logger = logging.getLogger("src.workshop.worker")
 
 
 def build_worker(
