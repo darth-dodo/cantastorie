@@ -109,3 +109,88 @@ services:
       - key: OPENROUTER_API_KEY
         sync: false
         previewValue: preview-disabled
+
+      # --- Pipeline engine (ADR-012) -----------------------------------------
+      # inprocess (the default when unset) runs generation in this process;
+      # temporal starts a workflow that cantastorie-worker runs. Set in the
+      # dashboard, so a rollback is one value: PIPELINE_ENGINE=inprocess.
+      # Previews keep the in-process default with blank Temporal secrets.
+      - key: PIPELINE_ENGINE
+        sync: false
+        previewValue: inprocess
+      - key: TEMPORAL_ADDRESS
+        sync: false
+      - key: TEMPORAL_NAMESPACE
+        sync: false
+      - key: TEMPORAL_API_KEY
+        sync: false
+        previewValue: ""
+      - key: TEMPORAL_PAYLOAD_KEY
+        sync: false
+        previewValue: ""
+      - key: TEMPORAL_TASK_QUEUE
+        value: story-runs
+
+  # ---------------------------------------------------------------------------
+  # Story run worker (ADR-012): runs StoryRunWorkflow from the same image.
+  # No port and no health check; Render restarts it if it exits. It holds the
+  # generation keys but no Clerk key, and registers no publish function, so a
+  # run ends at staged and only a reviewed approve can publish.
+  # ---------------------------------------------------------------------------
+  - type: worker
+    name: cantastorie-worker
+    runtime: docker
+    dockerCommand: python -m src.workshop.worker
+    plan: starter
+    region: frankfurt
+    branch: main
+    # Deployed by CI's deploy job after the web (RENDER_WORKER_DEPLOY_HOOK_URL).
+    autoDeploy: false
+
+    # Render documents no Blueprint key that leaves one service out of
+    # preview environments. A preview copy is inert instead: the in-process
+    # engine, blank Temporal and R2 endpoint values and dummy keys, so the
+    # worker refuses to start (src/workshop/worker.py) and holds nothing live.
+    envVars:
+      - key: PIPELINE_ENGINE
+        value: temporal
+        previewValue: inprocess
+      - key: TEMPORAL_ADDRESS
+        sync: false
+      - key: TEMPORAL_NAMESPACE
+        sync: false
+      - key: TEMPORAL_API_KEY
+        sync: false
+        previewValue: ""
+      - key: TEMPORAL_PAYLOAD_KEY
+        sync: false
+        previewValue: ""
+      - key: TEMPORAL_TASK_QUEUE
+        value: story-runs
+      - key: CONTENT_DIR
+        value: /tmp/cantastorie-content
+      - key: STAGING_DIR
+        value: /tmp/cantastorie-staging
+      - key: SENTRY_DSN
+        sync: false
+      - key: SENTRY_ENVIRONMENT
+        value: production
+        previewValue: preview
+      - key: R2_ENDPOINT_URL
+        sync: false
+        previewValue: ""
+      - key: R2_BUCKET
+        sync: false
+      - key: R2_PUBLIC_BASE
+        sync: false
+      - key: R2_PENDING_BUCKET
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+        previewValue: preview-disabled
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+        previewValue: preview-disabled
+      - key: OPENROUTER_API_KEY
+        sync: false
+        previewValue: preview-disabled
