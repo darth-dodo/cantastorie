@@ -9,7 +9,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from src.api.clerk import CLERK_API_BASE, ClerkAPIError, set_family_token
+from src.api.clerk import CLERK_API_BASE, ClerkAPIError, get_family_token, set_family_token
 from src.config import Settings
 
 
@@ -58,3 +58,32 @@ def test_connection_error_raises_clerk_api_error() -> None:
 
     with pytest.raises(ClerkAPIError):
         asyncio.run(set_family_token("user_123", "a" * 32, _settings(), transport=transport))
+
+
+def test_get_family_token_reads_public_metadata() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200, json={"id": "user_123", "public_metadata": {"family_token": "b" * 32}}
+        )
+
+    token = asyncio.run(
+        get_family_token("user_123", _settings(), transport=httpx.MockTransport(handler))
+    )
+
+    assert token == "b" * 32
+    assert seen[0].method == "GET"
+    assert str(seen[0].url) == f"{CLERK_API_BASE}/users/user_123"
+
+
+def test_get_family_token_is_none_for_a_new_user() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "user_123", "public_metadata": {}})
+
+    token = asyncio.run(
+        get_family_token("user_123", _settings(), transport=httpx.MockTransport(handler))
+    )
+
+    assert token is None

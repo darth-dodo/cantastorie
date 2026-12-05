@@ -9,8 +9,10 @@ scoped to the session's family token.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -31,7 +33,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, ValidationError
 
 from src.api.auth import CandidateContext, ParentContext, require_parent, require_parent_candidate
-from src.api.clerk import ClerkAPIError, set_family_token
+from src.api.clerk import ClerkAPIError, get_family_token, set_family_token
 from src.api.rate_limit import SlidingWindowLimiter
 from src.api.routes._nav import fapi_host, home_path
 from src.api.routes._streaming import stream_object
@@ -164,6 +166,8 @@ def mint_family_token() -> str:
 
 # Per Clerk account: 5 provisioning attempts per 15 minutes (AI-497).
 provision_limiter = SlidingWindowLimiter(limit=5, window_s=15 * 60)
+# Provisioning is rare: one at a time keeps Clerk's read-then-write atomic.
+_provision_lock = asyncio.Lock()
 
 
 class ProvisionResponse(BaseModel):
@@ -679,15 +683,23 @@ async def provision(
     if ctx.family_token is not None:
         return ProvisionResponse(family_token=ctx.family_token, action="already")
 
-    family_token = mint_family_token()
-    try:
-        await set_family_token(ctx.user_id, family_token, settings)
-    except ClerkAPIError:
-        # No partial state: nothing was stored locally, and Clerk either
-        # rejected or never received the write. The client may simply retry.
-        raise HTTPException(
-            status_code=502, detail="could not save the family token; try again"
-        ) from None
+    # The session's claims lag a fresh write by up to a minute, so a second
+    # tab or the post-provision reload can arrive here with no token in the
+    # JWT. Clerk is asked first, under one lock, so a family is never started
+    # twice and an existing token is never overwritten.
+    async with _provision_lock:
+        try:
+            existing = await get_family_token(ctx.user_id, settings)
+            if existing is not None and re.fullmatch(FAMILY_TOKEN_PATTERN, existing):
+                return ProvisionResponse(family_token=existing, action="already")
+            family_token = mint_family_token()
+            await set_family_token(ctx.user_id, family_token, settings)
+        except ClerkAPIError:
+            # No partial state: nothing was stored locally, and Clerk either
+            # rejected or never received the write. The client may simply retry.
+            raise HTTPException(
+                status_code=502, detail="could not save the family token; try again"
+            ) from None
 
     logger.info(
         "family_provisioned",

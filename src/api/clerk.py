@@ -1,7 +1,8 @@
 """Clerk Backend API client (AI-410, ADR-003).
 
-The ONLY module in the codebase that calls Clerk's REST API. One operation:
-writing the family token into a user's public_metadata at provision time.
+The ONLY module in the codebase that calls Clerk's REST API. Two operations,
+both at provision time: reading a user's family token from public_metadata,
+and writing it there.
 Plain httpx — no Clerk SDK (settled: the request path verifies JWTs locally
 via JWKS and never talks to Clerk; this single write is the exception).
 
@@ -26,6 +27,32 @@ _TIMEOUT_SECONDS = 10.0
 
 class ClerkAPIError(Exception):
     """Clerk REST call failed. Message carries the status, never the key."""
+
+
+async def get_family_token(
+    user_id: str,
+    settings: Settings,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> str | None:
+    """The family_token in the Clerk user's public_metadata, if any.
+
+    Read from Clerk, not the session JWT: the JWT's claims can lag a fresh
+    write by up to a minute, so provisioning asks the source before minting.
+    """
+    url = f"{CLERK_API_BASE}/users/{user_id}"
+    headers = {
+        "Authorization": f"Bearer {settings.clerk_secret_key.get_secret_value()}",
+    }
+    try:
+        async with httpx.AsyncClient(transport=transport, timeout=_TIMEOUT_SECONDS) as client:
+            response = await client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        raise ClerkAPIError(f"Clerk user read failed: {type(exc).__name__}") from exc
+    if response.is_error:
+        raise ClerkAPIError(f"Clerk user read failed with status {response.status_code}")
+    metadata = response.json().get("public_metadata") or {}
+    token = metadata.get("family_token")
+    return token if isinstance(token, str) else None
 
 
 async def set_family_token(

@@ -49,11 +49,18 @@ def _make_app(settings: Settings) -> FastAPI:
 
 
 class _ClerkSpy:
-    """Records set_family_token calls; optionally raises."""
+    """Records set_family_token calls; optionally raises. `stored` is the
+    token Clerk already holds for the user, as get_family_token reads it."""
 
-    def __init__(self, raise_error: bool = False) -> None:
+    def __init__(self, raise_error: bool = False, stored: str | None = None) -> None:
         self.calls: list[tuple[str, str]] = []
         self.raise_error = raise_error
+        self.stored = stored
+
+    async def get(self, user_id: str, settings: Settings, **kwargs: Any) -> str | None:
+        if self.raise_error:
+            raise ClerkAPIError("Clerk user read failed with status 500")
+        return self.stored
 
     async def __call__(
         self, user_id: str, family_token: str, settings: Settings, **kwargs: Any
@@ -73,6 +80,7 @@ def _signed_in_client(
     private_key = generate_rsa_keypair()
     monkeypatch.setattr(auth_module, "_fetch_jwks", make_mock_fetch(private_key))
     monkeypatch.setattr(parent_module, "set_family_token", spy)
+    monkeypatch.setattr(parent_module, "get_family_token", spy.get)
     settings = clerk_settings()
     app = _make_app(settings)
     payload_kwargs: dict[str, Any] = {"include_family_token": include_family_token}
@@ -116,6 +124,19 @@ def test_second_sign_in_makes_no_rest_call(
     """Claims already carry a token → idempotent, zero Clerk calls."""
     spy = _ClerkSpy()
     client = _signed_in_client(monkeypatch, spy, family_token=VALID_TOKEN)
+    response = client.post("/parent/api/provision", json={})
+    assert response.status_code == 200
+    assert response.json() == {"family_token": VALID_TOKEN, "action": "already"}
+    assert spy.calls == []
+
+
+def test_a_stale_session_gets_the_token_clerk_already_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second tab, or the reload just after provisioning, still carries a
+    JWT without the token: Clerk's copy is returned, never overwritten."""
+    spy = _ClerkSpy(stored=VALID_TOKEN)
+    client = _signed_in_client(monkeypatch, spy)
     response = client.post("/parent/api/provision", json={})
     assert response.status_code == 200
     assert response.json() == {"family_token": VALID_TOKEN, "action": "already"}
