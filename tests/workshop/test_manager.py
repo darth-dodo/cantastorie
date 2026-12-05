@@ -415,6 +415,36 @@ def test_reap_stale_leaves_an_old_staged_run_awaiting_review(s3: S3Client) -> No
     assert reloaded.state == "staged"
 
 
+def test_reap_stale_spares_a_run_waiting_its_turn(s3: S3Client) -> None:
+    # A run queued behind another keeps its submit-time heartbeat while it waits
+    # on the lock; the poll's sweep during that wait must not fail it.
+    settings = _settings()
+    store = RunStore(settings, client=s3)
+    first = new_run("family-xyz", REQUEST)
+    waiting = _aged(new_run("family-abc", REQUEST), timedelta(hours=2))
+    store.save(first)
+    store.save(waiting)
+    swept: list[list[RunRecord]] = []
+
+    def generate(request: StoryRequest, st: Settings, run_id: str) -> str:
+        if not swept:
+            swept.append(manager.reap_stale())
+        return f"pending/staged/{run_id}"
+
+    manager = RunManager(store, settings, generate=generate)
+
+    async def run() -> list[RunRecord]:
+        return list(await asyncio.gather(manager.execute(first), manager.execute(waiting)))
+
+    finished = asyncio.run(run())
+
+    assert swept == [[]]
+    assert [r.state for r in finished] == ["staged", "staged"]
+    reloaded = store.load("family-abc", waiting.id)
+    assert reloaded is not None
+    assert reloaded.state == "staged"
+
+
 def test_resume_on_boot_reenters_queued_and_running_runs_only(s3: S3Client) -> None:
     settings = _settings()
     store = RunStore(settings, client=s3)

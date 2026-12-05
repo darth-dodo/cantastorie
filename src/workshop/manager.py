@@ -179,6 +179,10 @@ class RunManager:
         # but a sweep only matters relative to run_stale_after_seconds. None means
         # "never reaped", so the first call always runs.
         self._last_reap_at: datetime | None = None
+        # Runs this process owns, from submit (or boot resume) until execute ends.
+        # Their heartbeat is not refreshed while they wait on the lock or generate,
+        # so the reaper must skip them or it fails a run that is only queued.
+        self._inflight: set[str] = set()
 
     @property
     def store(self) -> RunStore:
@@ -191,6 +195,7 @@ class RunManager:
         self._count_global_run(refuse=not is_operator)
         record = new_run(family_token, request)
         self._store.save(record)
+        self._inflight.add(record.id)
         logger.info(
             "run_submitted",
             extra={
@@ -260,6 +265,13 @@ class RunManager:
         )
 
     async def execute(self, record: RunRecord) -> RunRecord:
+        self._inflight.add(record.id)
+        try:
+            return await self._execute(record)
+        finally:
+            self._inflight.discard(record.id)
+
+    async def _execute(self, record: RunRecord) -> RunRecord:
         async with self._lock:
             if record.state == "queued":
                 record = record.advance("running")
@@ -330,7 +342,7 @@ class RunManager:
         # and filters state in Python, so two state-filtered calls doubled the
         # R2 round-trips for no gain.
         swept = self._store.list_runs() if runs is None else runs
-        live = [r for r in swept if r.state in ("queued", "running")]
+        live = [r for r in swept if r.state in ("queued", "running") and r.id not in self._inflight]
         reaped: list[RunRecord] = []
         for record in live:
             updated = record.updated_at
@@ -359,6 +371,8 @@ class RunManager:
         # this listing runs.
         all_runs = await asyncio.to_thread(self._store.list_runs)
         pending = [r for r in all_runs if r.state in ("queued", "running")]
+        # Claimed up front: each waits its turn behind the one before it.
+        self._inflight.update(r.id for r in pending)
         logger.info(
             "boot_resume",
             extra={
