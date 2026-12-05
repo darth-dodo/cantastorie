@@ -319,3 +319,16 @@ jobs:
           # branch head (which may be a newer commit still in CI).
           curl -fsS -X POST "${RENDER_DEPLOY_HOOK_URL}&ref=${GITHUB_SHA}" > /dev/null
           echo "Render deploy triggered for ${GITHUB_SHA}."
+
+      # The story run worker (cantastorie-worker) ships the same commit, and
+      # only once the web hook above has been accepted. Its own hook secret.
+      - name: Trigger the worker's Render deploy hook
+        env:
+          RENDER_WORKER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_WORKER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_WORKER_DEPLOY_HOOK_URL" ]; then
+            echo "::notice title=Worker deploy skipped::RENDER_WORKER_DEPLOY_HOOK_URL is not set; the worker was not deployed (see docs/setup.md)."
+            exit 0
+          fi
+          curl -fsS -X POST "${RENDER_WORKER_DEPLOY_HOOK_URL}&ref=${GITHUB_SHA}" > /dev/null
+          echo "Render worker deploy triggered for ${GITHUB_SHA}."
