@@ -49,7 +49,7 @@ from src.pipeline.publish import (
     stories_from_manifests,
     unpublish_story,
 )
-from src.workshop.manager import RunManager
+from src.workshop.manager import BEADS, RunManager
 from src.workshop.records import (
     InvalidTransition,
     RunRecord,
@@ -192,6 +192,20 @@ def _checkpointed_steps(record: RunRecord, settings: Settings) -> list[str]:
         ):
             steps.extend(sorted(step.name for step in story_dir.iterdir() if step.is_dir()))
     return steps
+
+
+def progress_steps(record: RunRecord, settings: Settings) -> list[str]:
+    """The beads the progress views fill as done.
+
+    A Temporal run's steps happen on the worker, so they are read from its
+    record (ADR-012 decision 6): every bead before the one in flight, as the
+    folder-based view fills them. In-process runs keep the folder-based beads.
+    """
+    if record.engine != "temporal":
+        return _checkpointed_steps(record, settings)
+    if record.current_step in BEADS:
+        return list(BEADS[: BEADS.index(record.current_step)])
+    return list(record.completed_steps)
 
 
 def _staged_story_summary(story_id: str | None, settings: Settings) -> dict[str, object] | None:
@@ -452,7 +466,7 @@ async def run_page(
         _base_ctx(
             settings,
             record=record,
-            steps=_checkpointed_steps(record, settings),
+            steps=progress_steps(record, settings),
             live=LIVE_STATES,
             staged_story=staged_story,
             rel_time=_rel_time,
@@ -462,7 +476,7 @@ async def run_page(
 
 @router.get("/runs/{run_id}/progress", response_class=HTMLResponse)
 async def run_progress(
-    request: Request, settings: WorkshopSettings, manager: Manager, run_id: str
+    request: Request, settings: WorkshopSettings, manager: Manager, runs: Runs, run_id: str
 ) -> HTMLResponse:
     scope = await _scope(request, settings)
     if scope is None or not scope.is_operator:
@@ -475,13 +489,15 @@ async def run_progress(
         return record, _staged_story_summary(record.story_id, settings)
 
     record, staged_story = await run_in_threadpool(read_progress)
+    # A Temporal run whose workflow closed without updating it heals here.
+    record = await runs.reconcile(manager.store, record)
     return templates.TemplateResponse(
         request,
         "workshop/_progress.html",
         _base_ctx(
             settings,
             record=record,
-            steps=_checkpointed_steps(record, settings),
+            steps=progress_steps(record, settings),
             live=LIVE_STATES,
             staged_story=staged_story,
         ),

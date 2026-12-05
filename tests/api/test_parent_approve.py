@@ -24,7 +24,7 @@ from src.api import auth as auth_mod
 from src.api.auth import SESSION_COOKIE
 from src.api.main import create_app
 from src.api.routes.parent import get_family_publisher
-from src.api.routes.workshop import get_run_manager
+from src.api.routes.workshop import get_run_manager, get_temporal_runs
 from src.config import get_settings
 from src.pipeline.publish import staged_digest
 from src.workshop.manager import RunManager
@@ -36,6 +36,7 @@ from tests.api.clerk_jwt import (
     mint_token,
     now,
 )
+from tests.workshop.fake_temporal_runs import FakeTemporalRuns
 
 BUCKET = "cantastorie-published"
 PENDING_BUCKET = "cantastorie-pending"
@@ -85,6 +86,8 @@ class Harness:
         app.dependency_overrides[get_settings] = lambda: self.settings
         app.dependency_overrides[get_run_manager] = lambda: self.manager
         app.dependency_overrides[get_family_publisher] = lambda: self.publish
+        self.runs = FakeTemporalRuns(self.settings)
+        app.dependency_overrides[get_temporal_runs] = lambda: self.runs
         self.client = TestClient(app, base_url="https://testserver")
 
     def publish(self, story_id: str, family_token: str, expected_digest: str) -> None:

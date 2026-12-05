@@ -39,11 +39,11 @@ from src.api.routes._nav import fapi_host, home_path
 from src.api.routes._streaming import stream_object
 from src.api.routes._templates import templates
 from src.api.routes.workshop import (  # shared DI seam, overridable in tests
-    _checkpointed_steps,
     _staged_story_summary,
     begin_run,
     get_run_manager,
     get_temporal_runs,
+    progress_steps,
 )
 from src.config import Settings, get_settings
 from src.observability import family_hash
@@ -405,6 +405,7 @@ async def parent_run_progress(
     ctx: Annotated[ParentContext, Depends(require_parent)],
     settings: Annotated[Settings, Depends(get_settings)],
     manager: Manager,
+    runs: Runs,
 ) -> HTMLResponse:
     # Polled every 2 s while a run is live: keep its R2 reads off the event loop.
     def read_record() -> RunRecord | None:
@@ -415,6 +416,8 @@ async def parent_run_progress(
     record = await run_in_threadpool(read_record)
     if record is None:
         raise HTTPException(status_code=404)
+    # A Temporal run whose workflow closed without updating it heals here.
+    record = await runs.reconcile(manager.store, record)
     staged_story = (
         await run_in_threadpool(_staged_story_summary, record.story_id, settings)
         if record.state == "staged"
@@ -426,7 +429,7 @@ async def parent_run_progress(
         {
             "record": record,
             "live": ["queued", "running"],
-            "steps": _checkpointed_steps(record, settings),
+            "steps": progress_steps(record, settings),
             "staged_story": staged_story,
             "base_url": "/parent/runs",
         },

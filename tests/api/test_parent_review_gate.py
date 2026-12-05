@@ -366,3 +366,102 @@ def test_approve_publishes_off_the_event_loop(tmp_path: Path, s3: S3Client) -> N
 
     assert _approve(harness, record.id) == 303
     assert loops == [False]
+
+
+# ---------------------------------------------------------------------------
+# Temporal runs (ADR-012, move-pipeline-to-temporal tasks 4.2 and 4.3)
+# ---------------------------------------------------------------------------
+
+
+def _temporal_staged_run(store: RunStore, story_id: str) -> RunRecord:
+    """A run the worker took through every step to staged, unreviewed."""
+    record = new_run(FAMILY, StoryRequest(theme="the_sleepy_sea", language="en"), engine="temporal")
+    record = record.advance("running")
+    for step in ("write", "safety", "narrate", "illustrate", "assemble"):
+        record = record.at_step(step)
+    record = record.advance("staged", story_id=story_id)
+    store.save(record)
+    return record
+
+
+def test_approving_an_unreviewed_temporal_staged_story_is_refused(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = Harness(tmp_path, s3)
+    _stage_story(s3, "story-one")
+    record = _temporal_staged_run(harness.store, "story-one")
+    harness.sign_in(PARENT)
+
+    assert _approve_detail(harness, record.id) == (409, "Review the story before approving")
+    assert harness.published == []
+    reloaded = harness.store.load(FAMILY, record.id)
+    assert reloaded is not None
+    assert reloaded.state == "staged"
+
+
+def test_a_reviewed_temporal_staged_story_publishes_the_reviewed_bytes(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = Harness(tmp_path, s3)
+    _stage_story(s3, "story-one")
+    record = _temporal_staged_run(harness.store, "story-one")
+    harness.sign_in(PARENT)
+    harness.client.get(f"/parent/staged/story-one?run={record.id}")
+
+    assert _approve(harness, record.id) == 303
+    assert harness.published == [("story-one", FAMILY)]
+    assert harness.digests == [staged_digest("story-one", harness.settings, client=s3)]
+
+
+def _temporal_running(store: RunStore, *steps: str) -> RunRecord:
+    record = new_run(FAMILY, StoryRequest(theme="the_sleepy_sea", language="en"), engine="temporal")
+    record = record.advance("running")
+    for step in steps:
+        record = record.at_step(step)
+    store.save(record)
+    return record
+
+
+def test_the_parent_row_reads_a_temporal_runs_step_from_its_record(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = Harness(tmp_path, s3)
+    record = _temporal_running(harness.store, "write", "safety", "narrate")
+    harness.sign_in(PARENT)
+
+    row = harness.client.get(f"/parent/runs/{record.id}/progress").text
+
+    assert "narrating the pages" in row
+    assert row.count("ws-bead--done") == 3  # write, revise (filled past), safety
+    assert row.count("ws-bead--current") == 1
+
+
+def test_the_parent_row_names_the_step_a_temporal_run_failed_in(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = Harness(tmp_path, s3)
+    record = _temporal_running(harness.store, "write", "safety", "narrate")
+    harness.store.save(record.advance("failed", error="boom", failed_step="narrate"))
+    harness.sign_in(PARENT)
+
+    row = harness.client.get(f"/parent/runs/{record.id}/progress").text
+
+    assert "rested at narrate" in row
+    assert "boom" not in row  # the pipeline note stays on the operator bench
+
+
+def test_the_parent_poll_marks_a_run_failed_when_its_workflow_closed(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = Harness(tmp_path, s3)
+    record = _temporal_running(harness.store, "write", "safety")
+    harness.runs.closed[record.id] = "timed out"
+    harness.sign_in(PARENT)
+
+    row = harness.client.get(f"/parent/runs/{record.id}/progress").text
+
+    assert "rested at safety" in row
+    reloaded = harness.store.load(FAMILY, record.id)
+    assert reloaded is not None
+    assert reloaded.state == "failed"
+    assert reloaded.failed_step == "safety"

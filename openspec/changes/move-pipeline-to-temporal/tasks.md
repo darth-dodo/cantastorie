@@ -39,8 +39,8 @@ Each test is written first and seen failing before the code that makes it pass. 
 ## 4. The workshop reads workflow state
 
 - [x] 4.1 Test first: with the flag on, workshop submit, parent submit, retry of a failed run and run again record `engine=temporal` and start `story-run-{run_id}` instead of adding a background task; a second start for the same run is treated as success and starts nothing; verify in `tests/workshop/test_routes.py` and `tests/api/test_parent_pages.py`
-- [ ] 4.2 Test first (extend `tests/api/test_parent_review_gate.py` for the parent side): the workshop and parent progress fragments build their beads from `current_step` and `completed_steps` for Temporal records, and the failed screen names `failed_step`; in-process records keep the folder-based beads until group 6; verify the tests pass
-- [ ] 4.3 Test first: a Temporal record still `running` whose workflow describes as failed, timed out or terminated is marked `failed` on the next progress read, at most once per `reap_min_interval_seconds`; a queued record with no worker shows the waiting state; verify the tests pass
+- [x] 4.2 Test first (extend `tests/api/test_parent_review_gate.py` for the parent side): the workshop and parent progress fragments build their beads from `current_step` and `completed_steps` for Temporal records, and the failed screen names `failed_step`; in-process records keep the folder-based beads until group 6; verify the tests pass
+- [x] 4.3 Test first: a Temporal record still `running` whose workflow describes as failed, timed out or terminated is marked `failed` on the next progress read, at most once per `reap_min_interval_seconds`; a queued record with no worker shows the waiting state; verify the tests pass
 - [x] 4.4 Test first: boot resume and `reap_stale` skip Temporal records; verify in `tests/api/test_lifespan.py` and `tests/workshop/test_manager.py`
 - [ ] 4.5 E2E: the workshop run journey passes with the flag on against the dev server (`E2E_PORT=<free port> npx playwright test`), with a screenshot of progress during narrate and of a failed run naming its step
 

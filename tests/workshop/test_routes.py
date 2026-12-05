@@ -1492,3 +1492,148 @@ def test_turning_the_flag_off_leaves_a_live_temporal_run_on_the_worker(
     reloaded = harness.store.load("operator", on_worker.id)
     assert reloaded is not None
     assert reloaded.state == "running"
+
+
+def _temporal_run(*steps: str) -> RunRecord:
+    """A running Temporal record whose activities have entered these beads."""
+    record = new_run(
+        "operator", StoryRequest(theme="first_snow", language="it"), engine="temporal"
+    ).advance("running")
+    for step in steps:
+        record = record.at_step(step)
+    return record
+
+
+def _bead_states(html: str) -> dict[str, str]:
+    return {
+        label: state
+        for state, label in re.findall(r'ws-bead-label ws-bead-label--(\w+)">(\w+)<', html)
+    }
+
+
+def test_a_temporal_run_in_narrate_shows_write_and_safety_done_and_narrate_current(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    """The beads come from the record, not the web container's disk: a folder
+    left there for a later step is ignored."""
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write", "safety", "narrate")
+    harness.store.save(record)
+    (harness.settings.content_dir / "first_snow-it-abc" / "illustrate").mkdir(parents=True)
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    beads = _bead_states(fragment.text)
+    assert beads["write"] == "done"
+    assert beads["safety"] == "done"
+    assert beads["narrate"] == "current"
+    assert beads["illustrate"] == "future"
+    assert "Narrating the pages" in fragment.text
+    page = harness.client.get(f"/workshop/runs/{record.id}")
+    assert _bead_states(page.text)["narrate"] == "current"
+
+
+def test_a_temporal_run_in_revise_shows_revise_current(tmp_path: Path, s3: S3Client) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write", "safety", "revise")
+    harness.store.save(record)
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert _bead_states(fragment.text)["revise"] == "current"
+    assert "Softening for bedtime" in fragment.text
+
+
+def test_a_failed_temporal_run_names_the_step_it_failed_in(tmp_path: Path, s3: S3Client) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write", "safety", "narrate").advance(
+        "failed", error="narrate gave up", failed_step="narrate"
+    )
+    harness.store.save(record)
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert "The run rested at narrate" in fragment.text
+    assert _rest_bead(fragment.text) == ["narrate"]
+
+
+def test_a_queued_temporal_run_with_no_worker_shows_it_waiting(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = new_run("operator", StoryRequest(theme="first_snow", language="it"), engine="temporal")
+    harness.store.save(record)
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert "In the queue" in fragment.text
+    assert "hx-get" in fragment.text  # still waiting for a worker
+    assert harness.runs.described == [record.id]
+    reloaded = harness.store.load("operator", record.id)
+    assert reloaded is not None
+    assert reloaded.state == "queued"
+
+
+@pytest.mark.parametrize("closed", ["failed", "timed out", "terminated", "cancelled"])
+def test_a_closed_workflow_marks_its_running_record_failed_on_the_next_read(
+    tmp_path: Path, s3: S3Client, closed: str
+) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write", "safety", "narrate", "illustrate")
+    harness.store.save(record)
+    harness.runs.closed[record.id] = closed
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    reloaded = harness.store.load("operator", record.id)
+    assert reloaded is not None
+    assert reloaded.state == "failed"
+    assert reloaded.failed_step == "illustrate"
+    assert closed in (reloaded.error or "")
+    assert "The run rested at illustrate" in fragment.text
+    assert "hx-get" not in fragment.text
+
+
+def test_the_workflow_is_described_at_most_once_per_reap_interval(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write")
+    harness.store.save(record)
+
+    for _ in range(3):
+        harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert harness.runs.described == [record.id]
+
+
+def test_an_unreachable_temporal_does_not_break_the_progress_poll(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write")
+    harness.store.save(record)
+    harness.runs.describe_error = RuntimeError("Temporal unreachable")
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert fragment.status_code == 200
+    assert 'data-state="running"' in fragment.text
+
+
+def test_an_in_process_run_is_never_described(tmp_path: Path, s3: S3Client) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = new_run("operator", StoryRequest(theme="first_snow", language="it")).advance("running")
+    harness.store.save(record)
+
+    harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert harness.runs.described == []
