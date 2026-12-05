@@ -48,6 +48,7 @@ from src.workshop.temporal.retries import as_activity_error
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from datetime import timedelta
 
     import httpx
     from mypy_boto3_s3 import S3Client
@@ -71,6 +72,10 @@ class RunRef(BaseModel):
 
     run_id: str
     family_token: str
+    # How long a provider step may go without a heartbeat before the server
+    # retries it on another worker. Input, not a constant, so the worker-stop
+    # test can shorten it; old histories decode with the default.
+    heartbeat_timeout_seconds: int = 60
 
 
 class StoryStep(BaseModel):
@@ -150,6 +155,13 @@ class Providers:
     image_safety_model: Model | None = None
 
 
+def beat_interval(heartbeat_timeout: timedelta | None) -> float:
+    """At least three beats per heartbeat timeout, and never slower than the default."""
+    if heartbeat_timeout is None:
+        return HEARTBEAT_EVERY_SECONDS
+    return min(HEARTBEAT_EVERY_SECONDS, heartbeat_timeout.total_seconds() / 3)
+
+
 @contextlib.contextmanager
 def _heartbeating() -> Iterator[None]:
     """Heartbeat while a long step runs, from a thread that shares the activity context.
@@ -162,9 +174,11 @@ def _heartbeating() -> Iterator[None]:
     stop = threading.Event()
     context = contextvars.copy_context()
 
+    every = beat_interval(activity.info().heartbeat_timeout)
+
     def beat() -> None:
         activity.heartbeat()
-        while not stop.wait(HEARTBEAT_EVERY_SECONDS):
+        while not stop.wait(every):
             activity.heartbeat()
 
     ticker = threading.Thread(target=context.run, args=(beat,), daemon=True)

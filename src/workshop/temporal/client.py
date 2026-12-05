@@ -14,6 +14,8 @@ from temporalio.converter import DataConverter, DefaultFailureConverterWithEncod
 from src.config import Settings, decode_payload_key
 from src.workshop.temporal.codec import AesGcmPayloadCodec
 
+_LOOPBACK = {"localhost", "127.0.0.1"}
+
 
 def data_converter(payload_key: bytes) -> DataConverter:
     return dataclasses.replace(
@@ -26,9 +28,11 @@ def data_converter(payload_key: bytes) -> DataConverter:
 async def connect(settings: Settings, *, tls: bool | None = None) -> Client:
     """Connect with the Temporal settings; TLS follows the API key unless set.
 
-    With an API key (Temporal Cloud) TLS is on by default; ``tls=False`` is only
-    for the local dev and test servers.
+    With an API key (Temporal Cloud) TLS is on by default. A loopback address
+    is the local dev server (``make dev-worker``), which speaks plain TCP.
     """
+    if tls is None and settings.temporal_address.rsplit(":", 1)[0] in _LOOPBACK:
+        tls = False
     return await Client.connect(
         settings.temporal_address,
         namespace=settings.temporal_namespace,

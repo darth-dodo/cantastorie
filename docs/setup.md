@@ -1,11 +1,12 @@
 # Deploying Cantastorie
 
-Cantastorie has two deployed pieces and one that never deploys:
+Cantastorie has three deployed pieces and one that never deploys:
 
 | Piece | Where | Serves |
 |-------|-------|--------|
 | **Web service** | Render (Docker, `render.yaml`) | The landing page, the child player, the parent area and the workshop; runs story generation in-process |
 | **Content bucket** | Cloudflare R2 | Published stories and prompts, fetched bucket-direct |
+| **Story run worker** | Render (`cantastorie-worker`, same image, `render.yaml`) | Runs story runs as Temporal workflows when `PIPELINE_ENGINE=temporal` ([ADR-012](adr/ADR-012-durable-story-runs-on-temporal.md)); idle until then |
 | **Pipeline CLI** | Your laptop only | Operator commands (`publish-prompts`, `audit`, local runs) against a local `.env` |
 
 The web service is not secret-free. A parent or operator run generates its story inside the web process (`src/workshop/manager.py` calls `generate_story`), so the service needs the generation key, the R2 credentials and the Clerk settings that `src/config.py` reads:
@@ -220,7 +221,7 @@ uv run cantastorie audit
    - **`OPENROUTER_API_KEY`**, which in-process generation needs for every model call.
    - **`CLERK_PUBLISHABLE_KEY`** and **`CLERK_JWKS_URL`** (without them `/parent` and `/workshop` answer 404), **`CLERK_SECRET_KEY`** (family-token provisioning), and optionally `CLERK_ISSUER`. The last two are not declared in `render.yaml`; add them by hand.
    - **`SENTRY_DSN`**, optional, for error monitoring.
-   - **`PIPELINE_ENGINE`**, optional, default `inprocess`: runs execute in the web process as described below. `temporal` (ADR-012) is for the Temporal engine: no route reads it yet, so runs still execute in-process, but the app refuses to boot with it unless all of `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and `TEMPORAL_PAYLOAD_KEY` (32 random bytes in base64, the AES-GCM key every workflow payload is encrypted with) are set. Leave it unset until the worker service and the Temporal Cloud namespace exist (`move-pipeline-to-temporal`, task groups 3 to 5).
+   - **`PIPELINE_ENGINE`**, optional, default `inprocess`: runs execute in the web process as described below. `temporal` (ADR-012) needs all of `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and `TEMPORAL_PAYLOAD_KEY`, or the app refuses to boot; see [The story run worker](#the-story-run-worker-adr-012) below. Leave it unset until the worker runs and the production rehearsal has passed (`move-pipeline-to-temporal`, task group 5).
 3. Wire up CI-gated deploys (below). `render.yaml` sets `autoDeploy: false`, so a push to `main` no longer redeploys by itself. The Dockerfile compiles Tailwind, installs the exact dependency set from `uv.lock`, and serves the shell. Render's health check is `/health/ready` (readiness: both R2 buckets answer `head_bucket`; 503 with the failing check named, never secrets), cached for 10 s; `/health` stays as plain liveness. If R2 is down, the new instance is not promoted. To roll back the gate itself, set `healthCheckPath` back to `/health`.
 4. **Ephemeral disk**: `render.yaml` points `CONTENT_DIR` and `STAGING_DIR` at `/tmp` because Render's filesystem is wiped on every deploy. Workshop run records and staged artifacts survive anyway — they persist to the R2 pending bucket (ADR-005) — but anything only on the container disk is gone at the next deploy. Inspect staged stories through the workshop UI, not the filesystem.
 
@@ -249,6 +250,38 @@ Render's deploys are zero-downtime: the new instance starts, passes `/health/rea
 - **Double generation cost.** The etag guard only protects the *write*. Both instances' `execute()` calls run the pipeline's step functions before either one saves, so the same narration/image/LLM calls can be paid for twice for one run during the overlap window. This is a real-money cost, not just wasted CPU, and there is no fix in this change — just this note. The product's volume (household-scale, ADR-005) and the overlap window's short duration keep the blast radius small; revisit with a run-level lock (e.g. a conditional "claim" write) if double-billing ever actually shows up in provider usage.
 - **Shutdown cancellation detaches rather than stops.** `lifespan`'s shutdown calls `resume_task.cancel()`, which raises `CancelledError` into the task at its next `await` — but when that `await` is `asyncio.to_thread(...)`, the underlying OS thread keeps running to completion in the background; Python cannot forcibly kill a thread. A cancelled boot resume's generation call can keep making provider calls and writing artifacts after the owning instance has otherwise shut down, orphaned and unobserved. This is a known limitation of `asyncio.to_thread` cancellation generally, not specific to this feature, and is accepted rather than worked around here.
 
+### The story run worker (ADR-012)
+
+`cantastorie-worker` is a Render background worker built from the same image. It runs `python -m src.workshop.worker`, which polls the `TEMPORAL_TASK_QUEUE` queue (`story-runs`) and runs each story run as a Temporal workflow, one step at a time. It has no port and no health check, holds no Clerk key, and registers no publish function: a run ends at staged, and only a reviewed approve on the web publishes. It refuses to start unless `PIPELINE_ENGINE=temporal` (set in `render.yaml`) and every Temporal value and `R2_PENDING_BUCKET` are set. Until the web's `PIPELINE_ENGINE` is `temporal` it idles.
+
+One-time setup:
+
+1. **Temporal Cloud namespace.** In the Temporal Cloud UI, create a namespace in region **`aws-eu-central-1`** (Frankfurt, next to Render and the EU bucket), with **API key** authentication. Note its id (`<namespace>.<account>`) and its gRPC namespace endpoint (`<namespace>.<account>.tmprl.cloud:7233`), both on the namespace page.
+2. **API key scoped to that namespace.** On the namespace page, **Generate API Key** creates a namespace-scoped service account and shows its key once (it may take a few minutes to be accepted). The account is named `<namespace>-service-account` and has Admin on that one namespace only. Never use an account-wide key.
+3. **Payload key.** 32 random bytes in base64, the AES-GCM key every workflow payload is encrypted with before it leaves the app: `python -c "import base64,os;print(base64.b64encode(os.urandom(32)).decode())"`. Web and worker must hold the same value. Losing it makes open runs undecodable; rotating it means letting open runs finish first.
+4. **Secrets in the Render dashboard**, all `sync: false` in `render.yaml`:
+
+   | Variable | Web | Worker |
+   |----------|-----|--------|
+   | `TEMPORAL_ADDRESS` (the namespace endpoint), `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_PAYLOAD_KEY` | yes | yes |
+   | `PIPELINE_ENGINE` | dashboard, unset means `inprocess` | `temporal`, set in `render.yaml` |
+   | `OPENROUTER_API_KEY`, the six `R2_*` values, `SENTRY_DSN` | yes | yes, the same values |
+   | `LANGSMITH_*` (tracing), set by hand like the web's | yes | yes, the same values |
+   | `CLERK_*` | yes | never |
+
+   `TEMPORAL_TASK_QUEUE` is a plain value in `render.yaml`, the same on both.
+5. **Deploy hook.** Render → `cantastorie-worker` → **Settings** → **Deploy Hook** → copy the URL into the GitHub Actions secret **`RENDER_WORKER_DEPLOY_HOOK_URL`**. CI's `deploy` job fires it after the web's hook, for the same commit; without it the step skips with a notice. Confirm **Auto-Deploy** is **Off** on the worker too.
+6. **Expire the run cache.** The worker's activities keep every step's artifacts under `pending/cache/` in the pending bucket, so a step retried on a new container finds them. Expire them after 14 days:
+
+   ```bash
+   wrangler r2 bucket lifecycle add cantastorie-pending run-cache pending/cache/ --expire-days 14 -J eu
+   wrangler r2 bucket lifecycle list cantastorie-pending -J eu
+   ```
+
+A redeploy or crash of the worker during a run is safe: the step that was running stops heartbeating, the server retries it on the next worker after its heartbeat timeout (a minute), and it finds every finished artifact in the cache.
+
+**Locally:** `make dev-worker` starts a Temporal dev server (`temporal server start-dev`, UI at http://localhost:8233; install the CLI with `brew install temporal`, or point `TEMPORAL=` at another binary) and the worker against it. It needs `TEMPORAL_PAYLOAD_KEY` and the R2 values in `.env`; the target sets the engine, the address, the `default` namespace and a placeholder API key (a loopback address connects without TLS). A real run on it calls OpenRouter and R2, so it costs money: the automated proof is `tests/workshop/temporal/test_worker_stop.py`, which runs the real worker on the dev server with provider fakes.
+
 ### Deploys are gated on CI (AI-479)
 
 Production ships only after CI passes. The `deploy` job in `.github/workflows/ci.yml` runs on a push to `main`, waits for the `CI Success` gate (lint, types, Python and JS tests, E2E, the security scan, the Docker build and the R2 audit), and then POSTs to a Render **deploy hook**. It never runs on pull requests. Without the hook secret it skips with a notice instead of failing, so forks stay green. `tests/test_deploy_pipeline.py` holds these rules in place.
@@ -272,24 +305,9 @@ Pick whichever is fastest:
 
 Story content is not part of a deploy. Published stories live in R2 and roll back through the publish pipeline, not through Render.
 
-### Preview environments (AI-464)
+### Preview environments (off)
 
-`render.yaml` turns on Render **preview environments**: every pull request gets its own short-lived copy of the Blueprint on a temporary `onrender.com` URL. The preview is rebuilt on each push and deleted when the PR merges or closes, or after 3 idle days (`expireAfterDays`). Render posts the URL on the PR, so a change can be opened on a phone before it merges.
-
-**A preview is read-only by construction.** It must never publish to the live bucket, write a family's data, or spend generation credit. `previewValue` overrides in `render.yaml` apply only to previews; the production values set in the dashboard are untouched.
-
-| Variable | In a preview | Why |
-|----------|--------------|-----|
-| `CLERK_PUBLISHABLE_KEY`, `CLERK_JWKS_URL` | empty | With Clerk unset, `/parent` and `/workshop` answer **404**, which closes every write path |
-| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `OPENROUTER_API_KEY` | `preview-disabled` | A second lock: nothing can publish or generate even if a route slips past |
-| `R2_ENDPOINT_URL` | empty | No R2 client can reach the live bucket, and the R2 config check (which requires a separate pending bucket) is skipped, so a preview boots either way |
-| `ASSET_BASE` | `/static/content` | Same-origin dev fixtures. The R2 CORS policy (`deploy/r2-cors.json`) lists exact origins, so a preview host could not fetch published stories |
-
-`tests/test_render_previews.py` builds settings from these `previewValue`s and asserts the result: landing, player and `/health` answer 200; the parent area and workshop answer 404.
-
-**What a preview shows:** the landing page, the child player, and the settings sheet, all against the fixture shelf. **What it doesn't:** the parent area and workshop (Clerk-gated), and real published art. Review those locally, or on production after merge.
-
-**Turning it on:** preview environments are a Render workspace feature. **Unverified:** whether it needs a paid workspace tier (Render's pricing page decides this). If the Blueprint sync reports previews as unavailable, enable them in **Blueprint → Settings → Preview environments**, or upgrade the workspace. Each live preview bills as its own Starter instance while it exists; the 3-day expiry bounds that cost.
+Preview environments (AI-464) are off since 2026-12-05: `render.yaml` has no `previews:` block, so a pull request gets no copy of the Blueprint. Render cannot leave one service out of a preview, so every preview would also have copied `cantastorie-worker`, and each preview billed its own Starter instances. Review a change locally (`make dev`), or on production after merge. The web's `previewValue` overrides in `render.yaml` are inert until they are removed.
 
 ---
 
@@ -452,7 +470,6 @@ On a phone on **cellular** (not home wifi), open the Render URL and confirm:
 ## Cost
 
 - **Render Starter**: ~$7/month, always-on (the cold-start decision — a bedtime app is opened cold nightly, and the free tier's spin-down would blow the 4-second first-open budget).
-- **Preview environments**: one extra Starter instance per open PR, prorated, and deleted after merge, close or 3 idle days.
 - **R2**: zero egress fees; storage for the launch library is pennies.
 - **Story runs**: the variable cost. Each run makes one story (text, safety checks, narration, illustrations), and the spend ceilings below bound how many run per day.
 - **Spoken prompts**: a one-off of about 35 TTS calls for the seven languages without them (unverified estimate: well under US$1). Reruns are free (see [Spoken prompts for every language](#spoken-prompts-for-every-language-h6-ai-481)).

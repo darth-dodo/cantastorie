@@ -13,6 +13,7 @@ Cantastorie is one FastAPI application with three faces: a child player at `/pla
 | Install deps | `make install` |
 | Install git hooks | `make install-hooks` |
 | Run dev server | `make dev` (FastAPI at :8000) |
+| Run the story run worker | `make dev-worker` (Temporal dev server plus `python -m src.workshop.worker`; needs the temporal CLI, R2 and `TEMPORAL_PAYLOAD_KEY` in `.env`) |
 | Watch CSS | `make dev-css` |
 | Build CSS | `make build-css` |
 | Run all tests | `make test` |

@@ -26,7 +26,7 @@ from src.pipeline.providers import NARRATION_TIMEOUT, TEXT_TIMEOUT, NarrationCli
 from src.pipeline.retry import MAX_ATTEMPTS, MAX_RETRY_AFTER_SECONDS
 from src.pipeline.steps.illustrate import IMAGE_TIMEOUT, ImageClient
 from src.workshop.records import StoryRequest
-from src.workshop.temporal.activities import HEARTBEAT_EVERY_SECONDS
+from src.workshop.temporal.activities import HEARTBEAT_EVERY_SECONDS, beat_interval
 from src.workshop.temporal.workflow import WORKFLOW_EXECUTION_TIMEOUT
 from tests.workshop.temporal.fakes import Fakes, OutputModel, safety_report
 from tests.workshop.temporal.harness import env, harness, loop, s3  # noqa: F401
@@ -109,3 +109,43 @@ def test_every_provider_step_outlasts_its_clients_and_heartbeats(
         assert start_to_close >= worst[name] + MARGIN, name
         assert timedelta(0) < heartbeat, name
         assert heartbeat >= timedelta(seconds=3 * HEARTBEAT_EVERY_SECONDS), name
+
+
+def test_the_heartbeat_timeout_defaults_to_a_minute_and_comes_from_the_run_input(
+    loop: asyncio.AbstractEventLoop,  # noqa: F811
+    env: WorkflowEnvironment,  # noqa: F811
+    s3: S3Client,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    bench = harness(env, tmp_path, s3)
+    run = bench.submit(StoryRequest(theme="the_sleepy_sea", language="en"))
+    assert run.heartbeat_timeout_seconds == 60
+    # The worker-stop test shortens it so a dropped attempt is retried in seconds.
+    run = run.model_copy(update={"heartbeat_timeout_seconds": 6})
+    outcome = loop.run_until_complete(bench.run(run, Fakes()))
+    assert outcome.failure is None
+    history = loop.run_until_complete(outcome.handle.fetch_history())
+    beats = {
+        event.activity_task_scheduled_event_attributes.activity_type.name: (
+            event.activity_task_scheduled_event_attributes.heartbeat_timeout.ToTimedelta()
+        )
+        for event in history.events
+        if event.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED
+    }
+    assert {"write", "safety", "illustrate"} <= beats.keys()
+    for name in PROVIDER_STEPS & beats.keys():
+        assert beats[name] == timedelta(seconds=6), name
+
+
+@pytest.mark.parametrize(
+    ("timeout", "every"),
+    [
+        (None, HEARTBEAT_EVERY_SECONDS),
+        (timedelta(seconds=60), HEARTBEAT_EVERY_SECONDS),
+        (timedelta(seconds=6), 2.0),
+    ],
+)
+def test_a_step_beats_at_least_three_times_per_heartbeat_timeout(
+    timeout: timedelta | None, every: float
+) -> None:
+    assert beat_interval(timeout) == every

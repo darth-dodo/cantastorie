@@ -77,3 +77,26 @@ def test_image_installs_the_locked_dependency_set() -> None:
 
 def test_image_logs_unbuffered() -> None:
     assert "PYTHONUNBUFFERED=1" in DOCKERFILE.read_text()
+
+
+def _deploy_runs() -> list[str]:
+    return [step.get("run", "") for step in _deploy_job()["steps"]]
+
+
+def test_deploy_fires_the_worker_hook_after_the_web_hook() -> None:
+    steps = _deploy_job()["steps"]
+    hooks = [
+        next(i for i, step in enumerate(steps) if f"secrets.{name}" in yaml.safe_dump(step))
+        for name in ("RENDER_DEPLOY_HOOK_URL", "RENDER_WORKER_DEPLOY_HOOK_URL")
+    ]
+    web, worker = hooks
+    assert web < worker
+    run = steps[worker]["run"]
+    assert 'curl -fsS -X POST "${RENDER_WORKER_DEPLOY_HOOK_URL}&ref=${GITHUB_SHA}"' in run
+    assert "secrets." not in run
+
+
+def test_the_worker_deploy_skips_cleanly_without_its_secret() -> None:
+    (run,) = [run for run in _deploy_runs() if "RENDER_WORKER_DEPLOY_HOOK_URL" in run]
+    assert '-z "$RENDER_WORKER_DEPLOY_HOOK_URL"' in run
+    assert "::notice" in run

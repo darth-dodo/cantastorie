@@ -25,16 +25,19 @@ def _blueprint() -> dict[str, Any]:
     return yaml.safe_load(BLUEPRINT.read_text())
 
 
-def _preview_env() -> dict[str, str]:
+def _service(name: str) -> dict[str, Any]:
+    (service,) = [s for s in _blueprint()["services"] if s["name"] == name]
+    return service
+
+
+def _preview_env(name: str = "cantastorie") -> dict[str, str]:
     """The env a preview sees for the keys the Blueprint overrides."""
-    (service,) = _blueprint()["services"]
+    service = _service(name)
     return {e["key"]: e["previewValue"] for e in service["envVars"] if "previewValue" in e}
 
 
-def test_previews_are_generated_automatically_and_expire() -> None:
-    previews = _blueprint()["previews"]
-    assert previews["generation"] == "automatic"
-    assert 0 < previews["expireAfterDays"] <= 7
+def test_previews_are_off_so_no_pr_gets_a_copy_of_the_worker() -> None:
+    assert "previews" not in _blueprint()
 
 
 def test_preview_overrides_cover_every_write_credential() -> None:
@@ -55,8 +58,8 @@ def test_previews_read_same_origin_fixtures_not_the_cors_locked_bucket() -> None
 def test_render_never_auto_deploys_so_ci_gates_production() -> None:
     # H3 (AI-479): a push to main must pass CI before it ships. The CI
     # `deploy` job fires the Render deploy hook; Render itself must not.
-    (service,) = _blueprint()["services"]
-    assert service["autoDeploy"] is False
+    for service in _blueprint()["services"]:
+        assert service["autoDeploy"] is False, service["name"]
 
 
 @pytest.fixture

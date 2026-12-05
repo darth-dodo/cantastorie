@@ -3,7 +3,8 @@
 No workflow or activity may publish, unpublish or write a manifest: the
 workflow ends at staged and publishing stays an HTTP action bound to the
 reviewed bytes. This guards every module under src/workshop/temporal,
-subpackages included, and catches a writer named through an import alias, an
+subpackages included, and the worker process (src/workshop/worker.py),
+and catches a writer named through an import alias, an
 attribute or a string (getattr). A call through a helper defined elsewhere is
 not caught here; group 2 checks the worker's registered activities (task 2.8).
 """
@@ -12,6 +13,7 @@ import ast
 from pathlib import Path
 
 TEMPORAL_PACKAGE = Path(__file__).resolve().parents[3] / "src" / "workshop" / "temporal"
+WORKER = TEMPORAL_PACKAGE.parent / "worker.py"
 
 FORBIDDEN = {
     "publish_story",
@@ -57,6 +59,11 @@ def test_no_temporal_module_reaches_a_publish_or_manifest_function() -> None:
     names = {module.name for module in _modules(TEMPORAL_PACKAGE)}
     assert {"client.py", "codec.py", "spike.py"} <= names
     assert _violations(TEMPORAL_PACKAGE) == {}
+
+
+def test_the_worker_process_reaches_no_publish_or_manifest_function() -> None:
+    assert WORKER.is_file()
+    assert _names_used(WORKER) & FORBIDDEN == set()
 
 
 def test_the_guard_sees_a_writer_in_a_subpackage(tmp_path: Path) -> None:
