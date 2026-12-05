@@ -13,10 +13,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from temporalio.client import Client, WorkflowExecutionStatus
 from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.service import RPCError, RPCStatusCode
 
 from src.observability import family_hash
 from src.workshop.records import ConcurrentModificationError
@@ -37,6 +39,9 @@ _CLOSED_WITHOUT_STAGING = {
     WorkflowExecutionStatus.TERMINATED: "terminated",
     WorkflowExecutionStatus.CANCELED: "cancelled",
 }
+# The server knows no workflow for the run: the web died between saving the
+# record and starting it, or retention removed a closed one.
+NO_WORKFLOW = "no workflow"
 
 
 class TemporalRuns:
@@ -74,8 +79,25 @@ class TemporalRuns:
         """How the run's workflow closed without staging, or None while it is
         open or when it completed."""
         handle = (await self.client()).get_workflow_handle(workflow_id(run_id))
-        description = await handle.describe()
+        try:
+            description = await handle.describe()
+        except RPCError as error:
+            if error.status == RPCStatusCode.NOT_FOUND:
+                return NO_WORKFLOW
+            raise
         return _CLOSED_WITHOUT_STAGING.get(description.status) if description.status else None
+
+    def _failed_note(self, record: RunRecord, reason: str | None) -> str | None:
+        """The failed note for a run whose workflow is closed or missing, or
+        None to leave the record as it is."""
+        if reason is None:
+            return None
+        if reason == NO_WORKFLOW:
+            age = (datetime.now(UTC) - record.updated_at).total_seconds()
+            if age < self._settings.reap_min_interval_seconds:
+                return None  # its start may still be on its way
+            return "no workflow exists for the run"
+        return f"the run's workflow {reason} before it updated the run"
 
     async def reconcile(self, store: RunStore, record: RunRecord) -> RunRecord:
         """Mark a live Temporal record failed when its workflow has closed.
@@ -102,11 +124,12 @@ class TemporalRuns:
                 },
             )
             return record
-        if reason is None:
+        note = self._failed_note(record, reason)
+        if note is None:
             return record
         failed = record.advance(
             "failed",
-            error=f"the run's workflow {reason} before it updated the run",
+            error=note,
             failed_step=record.current_step,
         )
         try:

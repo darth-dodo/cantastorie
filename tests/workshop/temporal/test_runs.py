@@ -15,7 +15,7 @@ import pytest
 from temporalio.client import WorkflowExecutionStatus
 
 from src.workshop.records import StoryRequest
-from src.workshop.temporal.runs import TemporalRuns
+from src.workshop.temporal.runs import NO_WORKFLOW, TemporalRuns
 from src.workshop.temporal.workflow import workflow_id
 from tests.workshop.temporal.harness import (  # noqa: F401
     FAMILY_TOKEN,
@@ -90,3 +90,20 @@ def test_closed_reason_names_a_workflow_that_closed_without_staging(
 
     assert live is None
     assert closed == "terminated"
+
+
+def test_closed_reason_names_a_run_with_no_workflow(
+    loop: asyncio.AbstractEventLoop,  # noqa: F811
+    env: WorkflowEnvironment,  # noqa: F811
+    tmp_path: Path,
+    s3: S3Client,  # noqa: F811
+) -> None:
+    # The web died between saving the record and starting its workflow.
+    bench = harness(env, tmp_path, s3)
+    record = bench.store.load(FAMILY_TOKEN, bench.submit(REQUEST).run_id)
+    assert record is not None
+
+    async def describe() -> str | None:
+        return await (await _runs(bench)).closed_reason(record.id)
+
+    assert loop.run_until_complete(describe()) == NO_WORKFLOW

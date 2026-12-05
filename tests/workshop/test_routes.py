@@ -38,6 +38,7 @@ from src.pipeline.models import Page, PageAudio, Story
 from src.pipeline.publish import STAGED_PREFIX
 from src.workshop.manager import RunManager
 from src.workshop.records import RunRecord, RunStore, StoryRequest, new_run
+from src.workshop.temporal.runs import NO_WORKFLOW
 from tests.api.clerk_jwt import (
     clerk_settings,
     generate_rsa_keypair,
@@ -1597,6 +1598,31 @@ def test_a_closed_workflow_marks_its_running_record_failed_on_the_next_read(
     assert closed in (reloaded.error or "")
     assert "The run rested at illustrate" in fragment.text
     assert "hx-get" not in fragment.text
+
+
+def test_a_queued_run_with_no_workflow_is_marked_failed_once_past_the_grace(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    # The web died after saving the record and before starting its workflow:
+    # left queued, it would hold the family's one active run forever.
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    old = new_run("operator", StoryRequest(theme="first_snow", language="it"), engine="temporal")
+    old = old.model_copy(update={"updated_at": datetime.now(UTC) - timedelta(minutes=5)})
+    fresh = new_run("operator", StoryRequest(theme="first_snow", language="it"), engine="temporal")
+    for record in (old, fresh):
+        harness.store.save(record)
+        harness.runs.closed[record.id] = NO_WORKFLOW
+
+    harness.client.get(f"/workshop/runs/{old.id}/progress")
+    harness.client.get(f"/workshop/runs/{fresh.id}/progress")
+
+    reloaded_old = harness.store.load("operator", old.id)
+    reloaded_fresh = harness.store.load("operator", fresh.id)
+    assert reloaded_old is not None and reloaded_old.state == "failed"
+    assert "no workflow" in (reloaded_old.error or "")
+    # Within the grace its start may still be on its way: left queued.
+    assert reloaded_fresh is not None and reloaded_fresh.state == "queued"
 
 
 def test_the_workflow_is_described_at_most_once_per_reap_interval(
