@@ -377,13 +377,24 @@ def build_traced_openai_client(
     *,
     http_client: httpx.AsyncClient | None = None,
     max_retries: int = DEFAULT_MAX_RETRIES,
+    timeout: httpx.Timeout | None = None,
 ) -> AsyncOpenAI:
+    if timeout is None:
+        return wrap_openai(
+            AsyncOpenAI(
+                base_url=settings.openrouter_base_url,
+                api_key=settings.openrouter_api_key.get_secret_value(),
+                http_client=http_client,
+                max_retries=max_retries,
+            )
+        )
     return wrap_openai(
         AsyncOpenAI(
             base_url=settings.openrouter_base_url,
             api_key=settings.openrouter_api_key.get_secret_value(),
             http_client=http_client,
             max_retries=max_retries,
+            timeout=timeout,
         )
     )
 

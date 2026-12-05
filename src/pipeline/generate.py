@@ -102,7 +102,7 @@ def generate_story(
         assembled = assemble_story(story, illustrations)
 
     s3 = _build_client(settings)
-    if language == "it" and not _prompts_already_staged(s3, settings, language):
+    if language == "it" and not prompts_already_staged(s3, settings, language):
         # The prompts are story-independent, so they share publish-prompts'
         # cache rather than this story's (M17): only the first run pays.
         with timed_step("narrate_prompts", story_id=story_id):
@@ -119,7 +119,7 @@ def generate_story(
         return stage_story(assembled, settings, client=s3)
 
 
-def _prompts_already_staged(s3: S3Client, settings: Settings, language: Language) -> bool:
+def prompts_already_staged(s3: S3Client, settings: Settings, language: Language) -> bool:
     """Whether pending/staged/prompts/{lang}/ already holds every current prompt.
 
     Story publish copies that prefix, so once all five are there a new run

@@ -21,7 +21,7 @@ the config otherwise (docs/architecture.md "Model roles").
 
 import hashlib
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import httpx
@@ -132,7 +132,7 @@ def judge_image(
     return ImageSafetyReport.model_validate_json(run_step(cache, STEP_NAME, inputs, produce))
 
 
-def _shown_images(illustrations: IllustrationSet) -> dict[str, Path]:
+def shown_images(illustrations: IllustrationSet) -> dict[str, Path]:
     """Every image a child sees, by slot. The character sheet never ships."""
     images = {page_slot(pid): path for pid, path in illustrations.page_images.items()}
     images.update({card_slot(key): path for key, path in illustrations.card_images.items()})
@@ -174,50 +174,72 @@ def illustrate_safely(
             illustrations = illustrate_story(
                 story, settings, cache, transport=transport, regenerations=regenerations
             )
-        shown = _shown_images(illustrations)
-        with timed_step("image_safety", story_id=story.id, round=round_, images=len(shown)):
-            failed = {
-                slot: report
-                for slot, path in shown.items()
-                if not (report := judge_image(path.read_bytes(), settings, cache, model=llm)).passed
-            }
-        if not failed:
+        with timed_step(
+            "image_safety", story_id=story.id, round=round_, images=len(shown_images(illustrations))
+        ):
+            redraws = judge_round(story, illustrations, regenerations, settings, cache, model=llm)
+        if redraws is None:
             return illustrations
-        exhausted = {
-            slot: report
-            for slot, report in failed.items()
-            if regenerations.get(slot, 0) >= IMAGE_SAFETY_MAX_REGENERATIONS
-        }
-        if exhausted:
-            criteria = sorted(
-                {c for report in exhausted.values() for c in _failed_criteria(report)}
-            )
-            logger.warning(
-                "image_safety_rejected",
-                extra={
-                    "event": "image_safety_rejected",
-                    "story_id": story.id,
-                    "slots": ",".join(sorted(exhausted)),
-                    "criteria": ",".join(criteria),
-                    "failed_slots": len(exhausted),
-                    "attempt": IMAGE_SAFETY_MAX_REGENERATIONS,
-                },
-            )
-            raise ImageSafetyRejectedError(
-                story,
-                [_failure_line(slot, report) for slot, report in exhausted.items()],
-                criteria=criteria,
-            )
-        for slot, report in failed.items():
-            regenerations[slot] = regenerations.get(slot, 0) + 1
-            logger.info(
-                "image_redraw",
-                extra={
-                    "event": "image_redraw",
-                    "story_id": story.id,
-                    "slot": slot,
-                    "attempt": regenerations[slot],
-                    "criteria": ",".join(_failed_criteria(report)),
-                },
-            )
+        regenerations = redraws
         round_ += 1
+
+
+def judge_round(
+    story: Story,
+    illustrations: IllustrationSet,
+    regenerations: Mapping[str, int],
+    settings: Settings,
+    cache: ArtifactCache,
+    *,
+    model: Model,
+) -> dict[str, int] | None:
+    """Judge every shown image once: None when all pass, else the next redraw counts.
+
+    Raises ImageSafetyRejectedError when a failing slot has already been
+    redrawn IMAGE_SAFETY_MAX_REGENERATIONS times. The Temporal workflow calls
+    this per round through its judge activity, so both engines share the bound.
+    """
+    failed = {
+        slot: report
+        for slot, path in shown_images(illustrations).items()
+        if not (report := judge_image(path.read_bytes(), settings, cache, model=model)).passed
+    }
+    if not failed:
+        return None
+    exhausted = {
+        slot: report
+        for slot, report in failed.items()
+        if regenerations.get(slot, 0) >= IMAGE_SAFETY_MAX_REGENERATIONS
+    }
+    if exhausted:
+        criteria = sorted({c for report in exhausted.values() for c in _failed_criteria(report)})
+        logger.warning(
+            "image_safety_rejected",
+            extra={
+                "event": "image_safety_rejected",
+                "story_id": story.id,
+                "slots": ",".join(sorted(exhausted)),
+                "criteria": ",".join(criteria),
+                "failed_slots": len(exhausted),
+                "attempt": IMAGE_SAFETY_MAX_REGENERATIONS,
+            },
+        )
+        raise ImageSafetyRejectedError(
+            story,
+            [_failure_line(slot, report) for slot, report in exhausted.items()],
+            criteria=criteria,
+        )
+    redraws = dict(regenerations)
+    for slot, report in failed.items():
+        redraws[slot] = redraws.get(slot, 0) + 1
+        logger.info(
+            "image_redraw",
+            extra={
+                "event": "image_redraw",
+                "story_id": story.id,
+                "slot": slot,
+                "attempt": redraws[slot],
+                "criteria": ",".join(_failed_criteria(report)),
+            },
+        )
+    return redraws

@@ -14,17 +14,17 @@ Each test is written first and seen failing before the code that makes it pass. 
 
 ## 2. One workflow, one activity per step
 
-- [ ] 2.1 Test first in `tests/pipeline/test_cache.py`: with the R2 tier on, a store writes local and `pending/cache/{story-id}/{step}/{key}{suffix}` in the pending bucket; a load with an empty local folder returns the R2 bytes and writes the local copy; nothing lands in the public bucket; implement the tier in `src/pipeline/cache.py`; verify the tests pass
-- [ ] 2.2 Test first: `RunRecord` gains `engine` (default `inprocess` for old records), `current_step`, `completed_steps` and `failed_step` (reuse PR #209's field if it has merged); old JSON loads unchanged; verify in `tests/workshop/test_records.py`
-- [ ] 2.3 Test first in `tests/workshop/temporal/test_activities.py` with `ActivityEnvironment`: each step activity (write, safety, revise, narrate pages, narrate choice labels, illustrate, judge images, assemble, narrate prompts, stage) calls the existing step function, writes `current_step` to the record first, and returns references, never image or audio bytes; implement `src/workshop/temporal/activities.py`; verify the tests pass
-- [ ] 2.4 Test first: the activities' retry policy marks `StoryRejectedError`, `ImageSafetyRejectedError`, `ContentRulesViolation`, `httpx.ReadTimeout` and provider 500 and 4xx (except 429) non-retryable; a 503 storm sends at most 9 requests; a read timeout sends exactly 1; verify the tests pass
-- [ ] 2.5 Test first in `tests/workshop/temporal/test_workflow.py`: `StoryRunWorkflow` runs the steps in order, runs revise only when safety fails, stops after one revise, redraws a failing image slot at most twice, and calls `mark_staged` last; on a non-retryable failure it calls `mark_failed` with the step name; implement `src/workshop/temporal/workflow.py`; verify the tests pass
-- [ ] 2.6 Test first: the same request on both engines with the same fakes stages byte-identical `story.json` under the same story id; verify the test passes
-- [ ] 2.7 Test first (resume): a workflow whose worker is stopped during illustrate and restarted with an empty local folder completes, and the fake text and narration providers record no second call; verify the test passes
-- [ ] 2.8 Test first (review gate): after a completed workflow the record is `staged` with `reviewed` false, the public bucket has no new key, and the worker's registered activities include no publish, unpublish or manifest-writing function; verify the tests pass
-- [ ] 2.9 Test first (privacy): the recorded history of a run with a premise contains neither the premise nor the family token in clear, and the workflow id is `story-run-{run_id}`; verify the test passes
-- [ ] 2.10 Replay test: a recorded history from 2.5 replays without non-determinism errors; verify in CI
-- [ ] 2.11 Describe the workflow, activities and cache tier in `docs/system-overview.md`; verify every module path it names exists
+- [x] 2.1 Test first in `tests/pipeline/test_cache.py`: with the R2 tier on, a store writes local and `pending/cache/{story-id}/{step}/{key}{suffix}` in the pending bucket; a load with an empty local folder returns the R2 bytes and writes the local copy; nothing lands in the public bucket; implement the tier in `src/pipeline/cache.py`; verify the tests pass
+- [x] 2.2 Test first: `RunRecord` gains `engine` (default `inprocess` for old records), `current_step`, `completed_steps` and `failed_step` (reuse PR #209's field if it has merged); old JSON loads unchanged; verify in `tests/workshop/test_records.py`
+- [x] 2.3 Test first in `tests/workshop/temporal/test_activities.py` with `ActivityEnvironment`: each step activity (write, safety, revise, narrate pages, narrate choice labels, illustrate, judge images, assemble, narrate prompts, stage) calls the existing step function, writes `current_step` to the record first, and returns references, never image or audio bytes; implement `src/workshop/temporal/activities.py`; verify the tests pass
+- [x] 2.4 Test first: the activities' retry policy marks `StoryRejectedError`, `ImageSafetyRejectedError`, `ContentRulesViolation`, `httpx.ReadTimeout` and provider 500 and 4xx (except 429) non-retryable; a 503 storm sends at most 9 requests; a read timeout sends exactly 1; verify the tests pass
+- [x] 2.5 Test first in `tests/workshop/temporal/test_workflow.py`: `StoryRunWorkflow` runs the steps in order, runs revise only when safety fails, stops revising once the gate passes and after at most `MAX_REVISIONS` (2) revisions, then rejects, redraws a failing image slot at most twice, and calls `mark_staged` last; on a non-retryable failure it calls `mark_failed` with the step name; implement `src/workshop/temporal/workflow.py`; verify the tests pass
+- [x] 2.6 Test first: the same request on both engines with the same fakes stages byte-identical `story.json` under the same story id; verify the test passes
+- [x] 2.7 Test first (resume): a workflow whose worker is stopped during illustrate and restarted with an empty local folder completes, and the fake text and narration providers record no second call; verify the test passes
+- [x] 2.8 Test first (review gate): after a completed workflow the record is `staged` with `reviewed` false, the public bucket has no new key, and the worker's registered activities include no publish, unpublish or manifest-writing function; verify the tests pass
+- [x] 2.9 Test first (privacy): the recorded history of a run with a premise contains neither the premise nor the family token in clear, and the workflow id is `story-run-{run_id}`; verify the test passes
+- [x] 2.10 Replay test: a recorded history from 2.5 replays without non-determinism errors; verify in CI
+- [x] 2.11 Describe the workflow, activities and cache tier in `docs/system-overview.md`; verify every module path it names exists
 
 ## 3. Worker process in render.yaml
 
@@ -33,6 +33,8 @@ Each test is written first and seen failing before the code that makes it pass. 
 - [ ] 3.3 Extend the CI deploy job to fire the worker's deploy hook after the web's; verify `tests/test_deploy_pipeline.py` covers both hooks
 - [ ] 3.4 Add `make dev-worker` (dev server plus worker) and document it in AGENTS.md's command table; verify it starts locally and a run started with the flag on completes against the dev server
 - [ ] 3.5 Document the worker, the namespace or server setup, the secrets and the `pending/cache/` lifecycle rule (`wrangler r2 bucket lifecycle add cantastorie-pending run-cache pending/cache/ --expire-days 14 -J eu`) in `docs/setup.md` and the FACTORY.md secrets table; verify the commands run as written or with `--help`
+
+- [ ] 3.6 Test first (review F4 on PR #220): a worker-stop test on `WorkflowEnvironment.start_local()` for the heartbeat-timeout path. Start a run on the real worker from 3.1, stop the worker during illustrate without letting the attempt finish, start a second worker on an empty disk, and check the dropped attempt is retried after its heartbeat timeout with no second text or narration call. The time-skipping test server freezes its clock while an attempt is outstanding, so `test_resume.py` models a failed attempt instead. Needs the dev server binary cached in CI like the test server, and a heartbeat timeout the test can shorten (passed in the workflow input or a worker setting, not a workflow constant); verify the test passes in CI before 5.1 spends a paid run
 
 ## 4. The workshop reads workflow state
 

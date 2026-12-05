@@ -244,6 +244,10 @@ def write_story(
     """
     llm = model if model is not None else build_model(settings.write_model, settings)
     inputs = {**_write_inputs(theme, language, settings, premise), "shape": shape}
+    # The dialect note the prompt sends, only when present. It keys the cache,
+    # not the story id, so story ids stay as they were.
+    if note := dialect_note(language):
+        inputs["dialect_note"] = note
     story_id = derive_story_id(theme, language, settings, premise, shape=shape, run_nonce=run_nonce)
 
     def produce() -> bytes:

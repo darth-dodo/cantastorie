@@ -48,6 +48,8 @@ V1_REVIEWED_IDS_KEY = "reviewed_story_ids"
 logger = logging.getLogger(__name__)
 
 RunState = Literal["queued", "running", "staged", "approved", "rejected", "failed"]
+# Which engine executes a run (ADR-012), chosen at submit and kept for the run.
+Engine = Literal["inprocess", "temporal"]
 
 # The whole lifecycle. A service restart is deliberately not a state: an
 # interrupted run stays "running" in its record and resume-on-boot re-enters it.
@@ -138,6 +140,13 @@ class RunRecord(BaseModel):
     # The bead a failed run stopped on (#172); None when the failure fell
     # outside any step, or for records saved before it was kept.
     failed_step: str | None = None
+    # The engine the run executes on; records saved before ADR-012 ran in-process.
+    engine: Engine = "inprocess"
+    # Progress a Temporal run's activities write (ADR-012): the bead in flight
+    # and the beads already done, in the order they finished. In-process runs
+    # leave them empty and keep the folder-based beads.
+    current_step: str | None = None
+    completed_steps: list[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
     _etag: str | None = PrivateAttr(default=None)
@@ -179,8 +188,15 @@ class RunRecord(BaseModel):
     ) -> RunRecord:
         if state not in _TRANSITIONS[self.state]:
             raise InvalidTransition(f"{self.state} → {state} is not in the run lifecycle")
+        progress: dict[str, object] = {}
+        if state == "queued":
+            # A retry starts its progress clean.
+            progress = {"current_step": None, "completed_steps": []}
+        elif state == "staged":
+            progress = {"current_step": None, "completed_steps": self._with_current_done()}
         return self.model_copy(
             update={
+                **progress,
                 "state": state,
                 # A retry starts clean; a failure carries its reason.
                 "error": error if state == "failed" else None,
@@ -189,6 +205,24 @@ class RunRecord(BaseModel):
                 # A freshly staged story has not been seen yet.
                 "reviewed": False if state == "staged" else self.reviewed,
                 "reviewed_digest": None if state == "staged" else self.reviewed_digest,
+                "updated_at": datetime.now(UTC),
+            }
+        )
+
+    def _with_current_done(self) -> list[str]:
+        done = list(self.completed_steps)
+        if self.current_step is not None and self.current_step not in done:
+            done.append(self.current_step)
+        return done
+
+    def at_step(self, step: str) -> RunRecord:
+        """Enter a step: the one in flight before it counts as done."""
+        if step == self.current_step:
+            return self
+        return self.model_copy(
+            update={
+                "current_step": step,
+                "completed_steps": self._with_current_done(),
                 "updated_at": datetime.now(UTC),
             }
         )
@@ -206,12 +240,13 @@ class RunRecord(BaseModel):
         return self.model_copy(update={"reviewed": True, "reviewed_digest": digest})
 
 
-def new_run(family_token: str, request: StoryRequest) -> RunRecord:
+def new_run(family_token: str, request: StoryRequest, *, engine: Engine = "inprocess") -> RunRecord:
     now = datetime.now(UTC)
     return RunRecord(
         id=uuid.uuid4().hex,
         family_token=family_token,
         request=request,
+        engine=engine,
         created_at=now,
         updated_at=now,
     )

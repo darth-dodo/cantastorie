@@ -89,12 +89,18 @@ def revise_story(
 ) -> Story:
     """One targeted rewrite of a failed story; unchanged inputs, zero API calls."""
     llm = model if model is not None else build_model(settings.write_model, settings)
-    inputs = {
+    inputs: dict[str, object] = {
         "story": story.model_dump(mode="json"),
         "failures": list(failures),
         "model": settings.write_model,
         "prompt_version": PROMPT_VERSION,
     }
+    # The notes the prompt sends, only when present, so a language with none
+    # keeps its cache key (as write and safety key on the length note).
+    if note := length_note(story.language):
+        inputs["length_note"] = note
+    if note := dialect_note(story.language):
+        inputs["dialect_note"] = note
 
     def produce() -> bytes:
         failure_lines = "\n".join(f"- {failure}" for failure in failures)
@@ -121,7 +127,7 @@ def revise_story(
     return Story.model_validate_json(run_step(cache, "revise", inputs, produce))
 
 
-def _gate_failures(story: Story, report: SafetyReport) -> list[str]:
+def gate_failures(story: Story, report: SafetyReport) -> list[str]:
     """Everything wrong with this story, named precisely for a targeted rewrite."""
     failures = [
         f"content_rules/{violation.rule}: {violation.detail}" for violation in check_story(story)
@@ -167,7 +173,7 @@ def author_story(
         )
     with timed_step("safety", story_id=story.id, attempt=0):
         report = safety_gate(story, settings, cache, model=safety_model)
-    failures = _gate_failures(story, report)
+    failures = gate_failures(story, report)
 
     revisions = 0
     while failures and revisions < MAX_REVISIONS:
@@ -176,19 +182,24 @@ def author_story(
             story = revise_story(story, failures, settings, cache, model=revise_model)
         with timed_step("safety", story_id=story.id, attempt=revisions):
             report = safety_gate(story, settings, cache, model=safety_model)
-        failures = _gate_failures(story, report)
+        failures = gate_failures(story, report)
 
     if failures:
-        rejected = StoryRejectedError(story, failures)
-        logger.warning(
-            "story_safety_rejected",
-            extra={
-                "event": "story_safety_rejected",
-                "story_id": story.id,
-                "criteria": ",".join(rejected.criteria),
-                "failure_count": len(failures),
-                "attempt": revisions,
-            },
-        )
-        raise rejected
+        raise reject_story(story, failures, revisions)
     return story, report
+
+
+def reject_story(story: Story, failures: Sequence[str], attempt: int) -> StoryRejectedError:
+    """The rejection for a story still failing its gates, logged by criterion name."""
+    rejected = StoryRejectedError(story, failures)
+    logger.warning(
+        "story_safety_rejected",
+        extra={
+            "event": "story_safety_rejected",
+            "story_id": story.id,
+            "criteria": ",".join(rejected.criteria),
+            "failure_count": len(failures),
+            "attempt": attempt,
+        },
+    )
+    return rejected
