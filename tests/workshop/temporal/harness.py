@@ -1,8 +1,8 @@
 """Runs StoryRunWorkflow on the local time-skipping test server (task group 2).
 
-The worker is set up as group 3's will be: the app's client (codec on), the
-shared sandbox runner, and the activities on a one-thread executor with one
-activity at a time. No Temporal Cloud call is made, ever.
+The worker is the one ``python -m src.workshop.worker`` builds (build_worker):
+the app's client (codec on), the shared sandbox runner, and the activities on
+a one-thread executor with one activity at a time. No Temporal Cloud call is made, ever.
 """
 
 from __future__ import annotations
@@ -23,13 +23,12 @@ from pydantic import SecretStr
 from temporalio.api.enums.v1 import EventType
 from temporalio.client import Client, WorkflowFailureError, WorkflowHandle
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Worker
 
 from src.workshop.records import RunRecord, RunStore, StoryRequest, new_run
 from src.workshop.temporal.activities import RunRef, StoryActivities
 from src.workshop.temporal.client import connect
-from src.workshop.temporal.sandbox import WORKFLOW_RUNNER
 from src.workshop.temporal.workflow import StoryRunWorkflow, start_story_run
+from src.workshop.worker import build_worker
 from tests.workshop.temporal.fakes import PENDING_BUCKET, PUBLIC_BUCKET, Fakes, settings
 
 if TYPE_CHECKING:
@@ -37,6 +36,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mypy_boto3_s3 import S3Client
+    from temporalio.worker import Worker
 
     from src.config import Settings
 
@@ -132,14 +132,11 @@ class Harness:
     ) -> Worker:
         if activities is None:
             activities = self.activities(fakes)
-        return Worker(
+        return build_worker(
             client,
+            activities,
+            executor,
             task_queue=self.task_queue,
-            workflows=[StoryRunWorkflow],
-            activities=activities.registered(),
-            activity_executor=executor,
-            max_concurrent_activities=1,
-            workflow_runner=WORKFLOW_RUNNER,
             graceful_shutdown_timeout=graceful_shutdown,
         )
 
