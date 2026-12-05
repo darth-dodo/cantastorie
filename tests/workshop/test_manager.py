@@ -464,6 +464,69 @@ def test_resume_on_boot_reenters_queued_and_running_runs_only(s3: S3Client) -> N
     assert reloaded.updated_at == settled.updated_at
 
 
+def test_reap_stale_skips_temporal_runs(s3: S3Client) -> None:
+    """ADR-012 decision 11: a Temporal run lives on the worker, not in this
+    process, so an old heartbeat here says nothing about it."""
+    settings = _settings()
+    store = RunStore(settings, client=s3)
+    on_worker = _aged(
+        new_run("family-abc", REQUEST, engine="temporal").advance("running"), timedelta(hours=2)
+    )
+    store.save(on_worker)
+    manager = RunManager(store, settings, generate=_staged_story)
+
+    assert manager.reap_stale() == []
+    reloaded = store.load("family-abc", on_worker.id)
+    assert reloaded is not None
+    assert reloaded.state == "running"
+
+
+def test_resume_on_boot_skips_temporal_runs(s3: S3Client) -> None:
+    settings = _settings()
+    store = RunStore(settings, client=s3)
+    in_process = new_run("family-abc", REQUEST).advance("running")
+    on_worker = new_run("family-abc", REQUEST, engine="temporal").advance("running")
+    queued_on_worker = new_run("family-abc", REQUEST, engine="temporal")
+    for record in (in_process, on_worker, queued_on_worker):
+        store.save(record)
+    calls: list[str] = []
+
+    def generate(request: StoryRequest, st: Settings, run_id: str) -> str:
+        calls.append(run_id)
+        return _staged_story(request, st, run_id)
+
+    manager = RunManager(store, settings, generate=generate)
+    resumed = asyncio.run(manager.resume_on_boot())
+
+    assert [r.id for r in resumed] == [in_process.id]
+    assert calls == [in_process.id]
+    for record in (on_worker, queued_on_worker):
+        reloaded = store.load("family-abc", record.id)
+        assert reloaded is not None
+        assert reloaded.state == record.state
+
+
+def test_submit_records_the_engine_the_flag_names(s3: S3Client) -> None:
+    """ADR-012 decision 11: the flag is read at submit and kept on the record."""
+    settings = _settings().model_copy(update={"pipeline_engine": "temporal"})
+    store = RunStore(settings, client=s3)
+    manager = RunManager(store, settings, generate=_staged_story)
+
+    record = asyncio.run(manager.submit("family-abc", REQUEST))
+
+    assert record.engine == "temporal"
+    loaded = store.load("family-abc", record.id)
+    assert loaded is not None
+    assert loaded.engine == "temporal"
+
+
+def test_submit_defaults_to_the_in_process_engine(s3: S3Client) -> None:
+    settings = _settings()
+    manager = RunManager(RunStore(settings, client=s3), settings, generate=_staged_story)
+
+    assert asyncio.run(manager.submit("family-abc", REQUEST)).engine == "inprocess"
+
+
 # ---------------------------------------------------------------------------
 # Per-family run caps (AI-411)
 # ---------------------------------------------------------------------------
