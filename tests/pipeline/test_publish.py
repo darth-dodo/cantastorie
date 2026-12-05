@@ -23,6 +23,7 @@ from src.pipeline.content_rules import check_story
 from src.pipeline.models import Page, PageAudio, Story, Theme, WordTiming
 from src.pipeline.publish import (
     STAGED_PREFIX,
+    IncompleteStagedStoryError,
     StagedContentChangedError,
     publish_story,
     stage_story,
@@ -268,6 +269,21 @@ def test_publish_rejects_a_staged_story_with_a_different_id(tmp_path: Path, s3: 
         match="Staged story id 'actual-story' does not match requested id 'requested-story'",
     ):
         publish_story("requested-story", settings, client=s3)
+
+
+def test_publish_refuses_a_staged_story_with_a_missing_asset(tmp_path: Path, s3: S3Client) -> None:
+    # A staging cut short: story.json is there, one page's audio never landed.
+    settings = _settings(tmp_path)
+    assembled = _assembled(tmp_path)
+    stage_story(assembled, settings, client=s3)
+    story_id = assembled.story.id
+    lost = next(name for name in assembled.assets if name != assembled.story.cover)
+    s3.delete_object(Bucket=PENDING_BUCKET, Key=f"{STAGED_PREFIX}/{story_id}/{lost}")
+
+    with pytest.raises(IncompleteStagedStoryError, match=lost):
+        publish_story(story_id, settings, client=s3)
+
+    assert not [k for k in _keys(s3) if k.startswith("published/")]
 
 
 def test_publish_with_the_reviewed_digest_publishes(tmp_path: Path, s3: S3Client) -> None:
