@@ -218,6 +218,8 @@ class Settings(BaseSettings):
     temporal_namespace: str = ""
     temporal_api_key: SecretStr = SecretStr("")
     temporal_payload_key: SecretStr = SecretStr("")
+    # The queue the web starts runs on and the worker polls.
+    temporal_task_queue: str = "story-runs"
 
     @field_validator("log_level", mode="before")
     @classmethod

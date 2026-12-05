@@ -135,3 +135,12 @@ def test_a_refused_temporal_config_prints_no_part_of_a_secret(
     for secret in (s for s in (FAKE_API_KEY, payload_key) if s):
         for start in range(max(len(secret) - 7, 1)):
             assert secret[start : start + 8] not in text
+
+
+def test_runs_start_on_the_story_runs_task_queue_by_default() -> None:
+    assert Settings(_env_file=None).temporal_task_queue == "story-runs"
+
+
+def test_the_task_queue_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEMPORAL_TASK_QUEUE", "story-runs-staging")
+    assert Settings(_env_file=None).temporal_task_queue == "story-runs-staging"

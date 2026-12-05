@@ -14,7 +14,7 @@ import src.api.auth as auth_module
 import src.api.routes.parent as parent_module
 from src.api.auth import SESSION_COOKIE
 from src.api.routes._templates import TEMPLATES_DIR
-from src.api.routes.parent import get_run_manager
+from src.api.routes.parent import get_run_manager, get_temporal_runs
 from src.api.routes.parent import router as parent_router
 from src.config import Settings, get_settings
 from src.workshop.manager import RunCapExceeded
@@ -26,6 +26,7 @@ from tests.api.clerk_jwt import (
     mint_token,
     valid_payload,
 )
+from tests.workshop.fake_temporal_runs import FakeTemporalRuns
 
 VALID_TOKEN = "0123456789abcdef0123456789abcdef"  # pragma: allowlist secret
 
@@ -111,7 +112,10 @@ def test_provision_url_is_unchanged_after_prefix_refactor() -> None:
 class _FakeManager:
     """Records submit calls; optionally raises RunCapExceeded."""
 
-    def __init__(self, raise_cap: RunCapExceeded | None = None) -> None:
+    def __init__(
+        self, raise_cap: RunCapExceeded | None = None, *, engine: Any = "inprocess"
+    ) -> None:
+        self.engine = engine
         self.submits: list[tuple[str, Any]] = []
         self.executed: list[Any] = []
         self.raise_cap = raise_cap
@@ -131,7 +135,7 @@ class _FakeManager:
         if self.raise_cap is not None:
             raise self.raise_cap
         self.submits.append((family_token, request))
-        return new_run(family_token, request)
+        return new_run(family_token, request, engine=self.engine)
 
     async def execute(self, record: Any) -> Any:
         self.executed.append(record)
@@ -143,6 +147,7 @@ def _parent_client(
     manager: _FakeManager,
     *,
     family_token: str = VALID_TOKEN,
+    runs: FakeTemporalRuns | None = None,
 ) -> TestClient:
     private_key = generate_rsa_keypair()
     monkeypatch.setattr(auth_module, "_fetch_jwks", make_mock_fetch(private_key))
@@ -155,6 +160,8 @@ def _parent_client(
     settings = clerk_settings(clerk_issuer=issuer)
     app = _make_app(settings)
     app.dependency_overrides[get_run_manager] = lambda: manager
+    fake_runs = runs or FakeTemporalRuns(settings)
+    app.dependency_overrides[get_temporal_runs] = lambda: fake_runs
     token = mint_token(private_key, valid_payload(family_token=family_token, iss=issuer))
     client = TestClient(app)
     client.cookies.set(SESSION_COOKIE, token)
@@ -472,3 +479,20 @@ def test_published_at_maps_approved_story_ids_and_skips_runs_without_one() -> No
     published = parent_module._published_at([approved, empty, staged])
 
     assert published == {"s1": approved.updated_at}
+
+
+def test_with_the_flag_on_a_parent_request_starts_a_workflow_not_a_background_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _FakeManager(engine="temporal")
+    runs = FakeTemporalRuns(clerk_settings())
+    client = _parent_client(monkeypatch, manager, runs=runs)
+
+    response = client.post(
+        "/parent/runs", data={"theme": "the_sleepy_sea", "language": "it"}, follow_redirects=False
+    )
+
+    assert response.status_code == 303
+    assert len(manager.submits) == 1
+    assert manager.executed == []  # nothing runs in the web process
+    assert len(runs.started) == 1

@@ -41,7 +41,9 @@ from src.api.routes._templates import templates
 from src.api.routes.workshop import (  # shared DI seam, overridable in tests
     _checkpointed_steps,
     _staged_story_summary,
+    begin_run,
     get_run_manager,
+    get_temporal_runs,
 )
 from src.config import Settings, get_settings
 from src.observability import family_hash
@@ -66,6 +68,7 @@ from src.workshop.records import (
     StoryRequest,
     story_request_error_message,
 )
+from src.workshop.temporal.runs import TemporalRuns
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -122,6 +125,7 @@ def _family_view(manager: RunManager, settings: Settings, family_token: str) -> 
 
 
 Manager = Annotated[RunManager, Depends(get_run_manager)]
+Runs = Annotated[TemporalRuns, Depends(get_temporal_runs)]
 
 
 class FamilyPublisher(Protocol):
@@ -352,6 +356,7 @@ async def parent_request_story(
     settings: Annotated[Settings, Depends(get_settings)],
     manager: Manager,
     background: BackgroundTasks,
+    runs: Runs,
     theme: Annotated[str, Form()],
     language: Annotated[str, Form()],
     premise: Annotated[str, Form()] = "",
@@ -389,7 +394,7 @@ async def parent_request_story(
             "owned_count": len(view.owned),
         }
         return templates.TemplateResponse(request, "parent/being_made.html", context)
-    background.add_task(manager.execute, record)
+    await begin_run(record, manager, background, runs)
     return RedirectResponse("/parent", status_code=303)
 
 

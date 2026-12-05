@@ -17,6 +17,7 @@ step, which remains the only writer to published/.
 from __future__ import annotations
 
 import json as _json
+import logging
 import re
 import shutil
 from datetime import UTC, datetime
@@ -57,6 +58,7 @@ from src.workshop.records import (
     story_request_error_message,
 )
 from src.workshop.scope import WorkshopScope, resolve_scope
+from src.workshop.temporal.runs import TemporalRuns
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -64,6 +66,10 @@ if TYPE_CHECKING:
 LIVE_STATES = frozenset({"queued", "running"})
 
 router = APIRouter(prefix="/workshop")
+logger = logging.getLogger(__name__)
+
+# The failed note for a Temporal run whose workflow could not be started.
+START_FAILED_NOTE = "the run could not be handed to the story worker"
 
 
 class Publisher(Protocol):
@@ -78,6 +84,39 @@ def _default_manager() -> RunManager:
 
 def get_run_manager() -> RunManager:
     return _default_manager()
+
+
+@lru_cache
+def _default_temporal_runs() -> TemporalRuns:
+    return TemporalRuns(get_settings())
+
+
+def get_temporal_runs() -> TemporalRuns:
+    """One per process (it holds the describe throttle); connects on first use."""
+    return _default_temporal_runs()
+
+
+Runs = Annotated[TemporalRuns, Depends(get_temporal_runs)]
+
+
+async def begin_run(
+    record: RunRecord, manager: RunManager, background: BackgroundTasks, runs: TemporalRuns
+) -> None:
+    """Run a submitted record on the engine it names (ADR-012 decision 11):
+    a background task in this process, or a workflow on the worker."""
+    if record.engine != "temporal":
+        background.add_task(manager.execute, record)
+        return
+    try:
+        await runs.start(record)
+    except Exception:
+        # A queued Temporal record is never reaped, so it must not stay queued.
+        logger.exception(
+            "run_start_failed", extra={"event": "run_start_failed", "run_id": record.id}
+        )
+        await run_in_threadpool(
+            manager.store.save, record.advance("failed", error=START_FAILED_NOTE)
+        )
 
 
 def get_publisher() -> Publisher:
@@ -366,6 +405,7 @@ async def start_run(
     settings: WorkshopSettings,
     manager: Manager,
     background: BackgroundTasks,
+    runs: Runs,
     theme: Annotated[str, Form()],
     language: Annotated[str, Form()],
     premise: Annotated[str, Form()] = "",
@@ -391,7 +431,7 @@ async def start_run(
         )
         return templates.TemplateResponse(request, "workshop/dashboard.html", ctx, status_code=422)
     record = await manager.submit(scope.store_token, story_request)
-    background.add_task(manager.execute, record)
+    await begin_run(record, manager, background, runs)
     return RedirectResponse(f"/workshop/runs/{record.id}", status_code=303)
 
 
@@ -497,6 +537,7 @@ async def run_again(
     settings: WorkshopSettings,
     manager: Manager,
     background: BackgroundTasks,
+    runs: Runs,
     run_id: str,
 ) -> RedirectResponse:
     scope = await _scope(request, settings)
@@ -506,7 +547,7 @@ async def run_again(
         raise HTTPException(status_code=403)
     record = _record_or_404(manager, scope, run_id)
     new_record = await manager.submit(scope.store_token, record.request)
-    background.add_task(manager.execute, new_record)
+    await begin_run(new_record, manager, background, runs)
     return RedirectResponse(f"/workshop/runs/{new_record.id}", status_code=303)
 
 
