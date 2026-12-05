@@ -249,7 +249,7 @@ def test_run_row_polls_only_while_live(
     run = new_run(VALID_TOKEN, StoryRequest(theme="the_sleepy_sea", language="it"))
     for state in states:
         run = run.advance(state)  # type: ignore[arg-type]
-    monkeypatch.setattr(parent_module, "_checkpointed_steps", lambda record, settings: set())
+    monkeypatch.setattr(parent_module, "progress_steps", lambda record, settings: [])
     client = _make_client(monkeypatch, _FakeManager({run.id: run}))
     text = client.get(f"/parent/runs/{run.id}/progress").text
     assert ('hx-trigger="every 2s"' in text) is polls
