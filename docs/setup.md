@@ -221,7 +221,7 @@ uv run cantastorie audit
    - **`OPENROUTER_API_KEY`**, which in-process generation needs for every model call.
    - **`CLERK_PUBLISHABLE_KEY`** and **`CLERK_JWKS_URL`** (without them `/parent` and `/workshop` answer 404), **`CLERK_SECRET_KEY`** (family-token provisioning), and optionally `CLERK_ISSUER`. The last two are not declared in `render.yaml`; add them by hand.
    - **`SENTRY_DSN`**, optional, for error monitoring.
-   - **`PIPELINE_ENGINE`**, optional, default `inprocess`: runs execute in the web process as described below. `temporal` (ADR-012) needs all of `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and `TEMPORAL_PAYLOAD_KEY`, or the app refuses to boot; see [The story run worker](#the-story-run-worker-adr-012) below. Leave it unset until the worker runs and the routes read the flag (`move-pipeline-to-temporal`, task groups 4 and 5).
+   - **`PIPELINE_ENGINE`**, optional, default `inprocess`: runs execute in the web process as described below. `temporal` (ADR-012) needs all of `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY` and `TEMPORAL_PAYLOAD_KEY`, or the app refuses to boot; see [The story run worker](#the-story-run-worker-adr-012) below. Leave it unset until the worker runs and the production rehearsal has passed (`move-pipeline-to-temporal`, task group 5).
 3. Wire up CI-gated deploys (below). `render.yaml` sets `autoDeploy: false`, so a push to `main` no longer redeploys by itself. The Dockerfile compiles Tailwind, installs the exact dependency set from `uv.lock`, and serves the shell. Render's health check is `/health/ready` (readiness: both R2 buckets answer `head_bucket`; 503 with the failing check named, never secrets), cached for 10 s; `/health` stays as plain liveness. If R2 is down, the new instance is not promoted. To roll back the gate itself, set `healthCheckPath` back to `/health`.
 4. **Ephemeral disk**: `render.yaml` points `CONTENT_DIR` and `STAGING_DIR` at `/tmp` because Render's filesystem is wiped on every deploy. Workshop run records and staged artifacts survive anyway — they persist to the R2 pending bucket (ADR-005) — but anything only on the container disk is gone at the next deploy. Inspect staged stories through the workshop UI, not the filesystem.
 
@@ -266,6 +266,7 @@ One-time setup:
    | `TEMPORAL_ADDRESS` (the namespace endpoint), `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_PAYLOAD_KEY` | yes | yes |
    | `PIPELINE_ENGINE` | dashboard, unset means `inprocess` | `temporal`, set in `render.yaml` |
    | `OPENROUTER_API_KEY`, the six `R2_*` values, `SENTRY_DSN` | yes | yes, the same values |
+   | `LANGSMITH_*` (tracing), set by hand like the web's | yes | yes, the same values |
    | `CLERK_*` | yes | never |
 
    `TEMPORAL_TASK_QUEUE` is a plain value in `render.yaml`, the same on both.
@@ -278,8 +279,6 @@ One-time setup:
    ```
 
 A redeploy or crash of the worker during a run is safe: the step that was running stops heartbeating, the server retries it on the next worker after its heartbeat timeout (a minute), and it finds every finished artifact in the cache.
-
-**Previews.** Render documents no Blueprint key that leaves one service out of preview environments, so a preview may copy the worker. That copy is inert: `PIPELINE_ENGINE` is `inprocess`, the Temporal secrets and the R2 endpoint are blank and the other keys are dummies, so it refuses to start and holds nothing live (`tests/test_render_worker.py`). It can still bill as a Starter instance while the preview lives.
 
 **Locally:** `make dev-worker` starts a Temporal dev server (`temporal server start-dev`, UI at http://localhost:8233; install the CLI with `brew install temporal`, or point `TEMPORAL=` at another binary) and the worker against it. It needs `TEMPORAL_PAYLOAD_KEY` and the R2 values in `.env`; the target sets the engine, the address, the `default` namespace and a placeholder API key (a loopback address connects without TLS). A real run on it calls OpenRouter and R2, so it costs money: the automated proof is `tests/workshop/temporal/test_worker_stop.py`, which runs the real worker on the dev server with provider fakes.
 
@@ -306,26 +305,9 @@ Pick whichever is fastest:
 
 Story content is not part of a deploy. Published stories live in R2 and roll back through the publish pipeline, not through Render.
 
-### Preview environments (AI-464)
+### Preview environments (off)
 
-`render.yaml` turns on Render **preview environments**: every pull request gets its own short-lived copy of the Blueprint on a temporary `onrender.com` URL. The preview is rebuilt on each push and deleted when the PR merges or closes, or after 3 idle days (`expireAfterDays`). Render posts the URL on the PR, so a change can be opened on a phone before it merges.
-
-**A preview is read-only by construction.** It must never publish to the live bucket, write a family's data, or spend generation credit. `previewValue` overrides in `render.yaml` apply only to previews; the production values set in the dashboard are untouched.
-
-| Variable | In a preview | Why |
-|----------|--------------|-----|
-| `CLERK_PUBLISHABLE_KEY`, `CLERK_JWKS_URL` | empty | With Clerk unset, `/parent` and `/workshop` answer **404**, which closes every write path |
-| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `OPENROUTER_API_KEY` | `preview-disabled` | A second lock: nothing can publish or generate even if a route slips past |
-| `R2_ENDPOINT_URL` | empty | No R2 client can reach the live bucket, and the R2 config check (which requires a separate pending bucket) is skipped, so a preview boots either way |
-| `PIPELINE_ENGINE` | `inprocess` | Previews never start a Temporal workflow |
-| `TEMPORAL_API_KEY`, `TEMPORAL_PAYLOAD_KEY` | empty | No preview holds Temporal credentials; a preview copy of the worker refuses to start |
-| `ASSET_BASE` | `/static/content` | Same-origin dev fixtures. The R2 CORS policy (`deploy/r2-cors.json`) lists exact origins, so a preview host could not fetch published stories |
-
-`tests/test_render_previews.py` builds settings from these `previewValue`s and asserts the result: landing, player and `/health` answer 200; the parent area and workshop answer 404.
-
-**What a preview shows:** the landing page, the child player, and the settings sheet, all against the fixture shelf. **What it doesn't:** the parent area and workshop (Clerk-gated), and real published art. Review those locally, or on production after merge.
-
-**Turning it on:** preview environments are a Render workspace feature. **Unverified:** whether it needs a paid workspace tier (Render's pricing page decides this). If the Blueprint sync reports previews as unavailable, enable them in **Blueprint → Settings → Preview environments**, or upgrade the workspace. Each live preview bills as its own Starter instance while it exists; the 3-day expiry bounds that cost.
+Preview environments (AI-464) are off since 2026-12-05: `render.yaml` has no `previews:` block, so a pull request gets no copy of the Blueprint. Render cannot leave one service out of a preview, so every preview would also have copied `cantastorie-worker`, and each preview billed its own Starter instances. Review a change locally (`make dev`), or on production after merge. The web's `previewValue` overrides in `render.yaml` are inert until they are removed.
 
 ---
 
@@ -488,7 +470,6 @@ On a phone on **cellular** (not home wifi), open the Render URL and confirm:
 ## Cost
 
 - **Render Starter**: ~$7/month, always-on (the cold-start decision — a bedtime app is opened cold nightly, and the free tier's spin-down would blow the 4-second first-open budget).
-- **Preview environments**: one extra Starter instance per open PR, prorated, and deleted after merge, close or 3 idle days.
 - **R2**: zero egress fees; storage for the launch library is pennies.
 - **Story runs**: the variable cost. Each run makes one story (text, safety checks, narration, illustrations), and the spend ceilings below bound how many run per day.
 - **Spoken prompts**: a one-off of about 35 TTS calls for the seven languages without them (unverified estimate: well under US$1). Reruns are free (see [Spoken prompts for every language](#spoken-prompts-for-every-language-h6-ai-481)).

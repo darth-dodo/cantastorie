@@ -2,10 +2,8 @@
 
 The worker runs the story workflow from the web's image. It deploys only
 through CI, holds its secrets as dashboard values (sync: false), and holds no
-Clerk key, so it can never approve or publish. Render documents no Blueprint
-key that leaves one service out of preview environments, so a preview copy of
-the worker is made inert instead: it gets the in-process engine and blank
-Temporal secrets, and refuses to start.
+Clerk key, so it can never approve or publish. Preview environments are off,
+so no preview copy of the worker exists.
 """
 
 from __future__ import annotations
@@ -17,7 +15,6 @@ import pytest
 import yaml
 
 from src.config import Settings
-from src.workshop import worker as worker_module
 
 BLUEPRINT = Path(__file__).resolve().parents[1] / "render.yaml"
 SECRETS = {
@@ -74,30 +71,4 @@ def test_the_worker_holds_no_clerk_key_so_it_cannot_approve() -> None:
 def test_the_web_engine_is_a_dashboard_switch_that_defaults_in_process() -> None:
     engine = _env("cantastorie")["PIPELINE_ENGINE"]
     assert engine.get("sync") is False
-    assert engine["previewValue"] == "inprocess"
     assert Settings(_env_file=None).pipeline_engine == "inprocess"  # type: ignore[call-arg]
-
-
-def test_a_preview_copy_of_the_worker_refuses_to_start(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # Production values underneath, so the preview overrides must win.
-    monkeypatch.setenv("TEMPORAL_ADDRESS", "cantastorie.abc12.tmprl.cloud:7233")
-    monkeypatch.setenv("TEMPORAL_NAMESPACE", "cantastorie.abc12")
-    monkeypatch.setenv("R2_PENDING_BUCKET", "cantastorie-pending")
-    for key, entry in _env("cantastorie-worker").items():
-        if "previewValue" in entry:
-            monkeypatch.setenv(key, str(entry["previewValue"]))
-        elif "value" in entry:
-            monkeypatch.setenv(key, str(entry["value"]))
-    monkeypatch.setenv("CONTENT_DIR", str(tmp_path))
-    settings = Settings(_env_file=None)  # type: ignore[call-arg]
-    assert settings.temporal_api_key.get_secret_value() == ""
-    assert settings.r2_endpoint_url == ""
-
-    async def run(_: Settings) -> None:
-        raise AssertionError("a preview worker must not start")
-
-    monkeypatch.setattr(worker_module, "run", run)
-    with pytest.raises(SystemExit):
-        worker_module.main(settings)

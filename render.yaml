@@ -11,16 +11,8 @@
 # Runs the Dockerfile, whose first stage compiles the Tailwind stylesheet.
 # =============================================================================
 
-# -----------------------------------------------------------------------------
-# Preview environments (AI-464): every pull request gets its own short-lived
-# copy of this Blueprint at a temporary onrender.com URL, rebuilt on each push
-# and deleted when the PR merges or closes. Setup and caveats: docs/setup.md.
-# -----------------------------------------------------------------------------
-previews:
-  generation: automatic
-  # A preview left idle this long is deleted, so forgotten PRs don't keep
-  # billing a Starter instance.
-  expireAfterDays: 3
+# Preview environments are off (2026-12-05): Render cannot leave the worker out
+# of them, and each preview billed its own Starter instances.
 
 services:
   # ---------------------------------------------------------------------------
@@ -114,20 +106,16 @@ services:
       # inprocess (the default when unset) runs generation in this process;
       # temporal starts a workflow that cantastorie-worker runs. Set in the
       # dashboard, so a rollback is one value: PIPELINE_ENGINE=inprocess.
-      # Previews keep the in-process default with blank Temporal secrets.
       - key: PIPELINE_ENGINE
         sync: false
-        previewValue: inprocess
       - key: TEMPORAL_ADDRESS
         sync: false
       - key: TEMPORAL_NAMESPACE
         sync: false
       - key: TEMPORAL_API_KEY
         sync: false
-        previewValue: ""
       - key: TEMPORAL_PAYLOAD_KEY
         sync: false
-        previewValue: ""
       - key: TEMPORAL_TASK_QUEUE
         value: story-runs
 
@@ -147,24 +135,17 @@ services:
     # Deployed by CI's deploy job after the web (RENDER_WORKER_DEPLOY_HOOK_URL).
     autoDeploy: false
 
-    # Render documents no Blueprint key that leaves one service out of
-    # preview environments. A preview copy is inert instead: the in-process
-    # engine, blank Temporal and R2 endpoint values and dummy keys, so the
-    # worker refuses to start (src/workshop/worker.py) and holds nothing live.
     envVars:
       - key: PIPELINE_ENGINE
         value: temporal
-        previewValue: inprocess
       - key: TEMPORAL_ADDRESS
         sync: false
       - key: TEMPORAL_NAMESPACE
         sync: false
       - key: TEMPORAL_API_KEY
         sync: false
-        previewValue: ""
       - key: TEMPORAL_PAYLOAD_KEY
         sync: false
-        previewValue: ""
       - key: TEMPORAL_TASK_QUEUE
         value: story-runs
       - key: CONTENT_DIR
@@ -175,10 +156,8 @@ services:
         sync: false
       - key: SENTRY_ENVIRONMENT
         value: production
-        previewValue: preview
       - key: R2_ENDPOINT_URL
         sync: false
-        previewValue: ""
       - key: R2_BUCKET
         sync: false
       - key: R2_PUBLIC_BASE
@@ -187,10 +166,7 @@ services:
         sync: false
       - key: R2_ACCESS_KEY_ID
         sync: false
-        previewValue: preview-disabled
       - key: R2_SECRET_ACCESS_KEY
         sync: false
-        previewValue: preview-disabled
       - key: OPENROUTER_API_KEY
         sync: false
-        previewValue: preview-disabled

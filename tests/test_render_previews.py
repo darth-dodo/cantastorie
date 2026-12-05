@@ -36,10 +36,8 @@ def _preview_env(name: str = "cantastorie") -> dict[str, str]:
     return {e["key"]: e["previewValue"] for e in service["envVars"] if "previewValue" in e}
 
 
-def test_previews_are_generated_automatically_and_expire() -> None:
-    previews = _blueprint()["previews"]
-    assert previews["generation"] == "automatic"
-    assert 0 < previews["expireAfterDays"] <= 7
+def test_previews_are_off_so_no_pr_gets_a_copy_of_the_worker() -> None:
+    assert "previews" not in _blueprint()
 
 
 def test_preview_overrides_cover_every_write_credential() -> None:
@@ -51,14 +49,6 @@ def test_preview_overrides_cover_every_write_credential() -> None:
     # A blank endpoint means no R2 client can reach the live bucket, and the
     # R2 validator (which needs a separate pending bucket, B1) is skipped.
     assert env["R2_ENDPOINT_URL"] == ""
-
-
-def test_previews_keep_the_in_process_engine_with_blank_temporal_secrets() -> None:
-    for name in ("cantastorie", "cantastorie-worker"):
-        env = _preview_env(name)
-        assert env["PIPELINE_ENGINE"] == "inprocess", name
-        assert env["TEMPORAL_API_KEY"] == "", name
-        assert env["TEMPORAL_PAYLOAD_KEY"] == "", name
 
 
 def test_previews_read_same_origin_fixtures_not_the_cors_locked_bucket() -> None:
