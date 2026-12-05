@@ -214,3 +214,32 @@ def test_no_r2_configuration_means_no_boot_task_at_all() -> None:
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
         assert getattr(app.state, "resume_task", None) is None
+
+
+def test_boot_leaves_temporal_runs_to_the_worker(s3: S3Client) -> None:
+    """ADR-012 decision 11: boot resume and the boot reap skip Temporal records;
+    the worker runs them and the progress read reconciles them."""
+    settings = _settings()
+    store = RunStore(settings, client=s3)
+    stale = _aged(
+        new_run("family-abc", REQUEST, engine="temporal").advance("running"), timedelta(hours=2)
+    )
+    fresh = new_run("family-abc", REQUEST, engine="temporal")
+    store.save(stale)
+    store.save(fresh)
+
+    hold = threading.Event()
+    hold.set()
+    calls: list[StoryRequest] = []
+    manager = _blocking_manager(store, settings, hold, calls)
+    app = _wired_app(settings, manager)
+
+    with TestClient(app) as client:
+        client.get("/health")
+        _wait_until(lambda: manager._last_reap_at is not None)
+
+    assert calls == []
+    for record in (stale, fresh):
+        reloaded = store.load("family-abc", record.id)
+        assert reloaded is not None
+        assert reloaded.state == record.state

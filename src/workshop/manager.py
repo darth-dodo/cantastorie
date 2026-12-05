@@ -193,9 +193,12 @@ class RunManager:
         if not is_operator:
             self._enforce_caps(family_token)
         self._count_global_run(refuse=not is_operator)
-        record = new_run(family_token, request)
+        # The flag is read here and kept on the record (ADR-012 decision 11).
+        record = new_run(family_token, request, engine=self._settings.pipeline_engine)
         self._store.save(record)
-        self._inflight.add(record.id)
+        if record.engine != "temporal":
+            # Only an in-process run reaches execute, which releases the claim.
+            self._inflight.add(record.id)
         logger.info(
             "run_submitted",
             extra={
@@ -342,7 +345,14 @@ class RunManager:
         # and filters state in Python, so two state-filtered calls doubled the
         # R2 round-trips for no gain.
         swept = self._store.list_runs() if runs is None else runs
-        live = [r for r in swept if r.state in ("queued", "running") and r.id not in self._inflight]
+        # A Temporal run lives on the worker; its progress read reconciles it.
+        live = [
+            r
+            for r in swept
+            if r.state in ("queued", "running")
+            and r.engine != "temporal"
+            and r.id not in self._inflight
+        ]
         reaped: list[RunRecord] = []
         for record in live:
             updated = record.updated_at
@@ -370,7 +380,9 @@ class RunManager:
         # lifespan — never stalls request handling, including /health, while
         # this listing runs.
         all_runs = await asyncio.to_thread(self._store.list_runs)
-        pending = [r for r in all_runs if r.state in ("queued", "running")]
+        pending = [
+            r for r in all_runs if r.state in ("queued", "running") and r.engine != "temporal"
+        ]
         # Claimed up front: each waits its turn behind the one before it.
         self._inflight.update(r.id for r in pending)
         logger.info(

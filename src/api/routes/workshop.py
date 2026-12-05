@@ -7,16 +7,18 @@ workshop does not exist); a signed-in operator (Clerk `public_metadata.role ==
 soon" page. Every request resolves a WorkshopScope from the verified JWT, and
 store partitioning threads through `scope.store_token`.
 
-Runs execute through the RunManager as FastAPI background tasks — in-process,
-one at a time, durable in R2 before the first step (src/workshop/manager.py).
-Progress is read from the run record plus the working folder's checkpoint
-dirs; there is no parallel status store. Publish calls the pipeline's publish
+Runs execute on the engine their record names (ADR-012): in-process through
+the RunManager as FastAPI background tasks (src/workshop/manager.py), or as a
+Temporal workflow on the worker (src/workshop/temporal/runs.py). Progress is
+read from the run record, plus the working folder's checkpoint dirs for
+in-process runs; there is no parallel status store. Publish calls the pipeline's publish
 step, which remains the only writer to published/.
 """
 
 from __future__ import annotations
 
 import json as _json
+import logging
 import re
 import shutil
 from datetime import UTC, datetime
@@ -48,7 +50,7 @@ from src.pipeline.publish import (
     stories_from_manifests,
     unpublish_story,
 )
-from src.workshop.manager import RunManager
+from src.workshop.manager import BEADS, RunManager
 from src.workshop.records import (
     InvalidTransition,
     RunRecord,
@@ -57,6 +59,7 @@ from src.workshop.records import (
     story_request_error_message,
 )
 from src.workshop.scope import WorkshopScope, resolve_scope
+from src.workshop.temporal.runs import TemporalRuns
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -64,6 +67,10 @@ if TYPE_CHECKING:
 LIVE_STATES = frozenset({"queued", "running"})
 
 router = APIRouter(prefix="/workshop")
+logger = logging.getLogger(__name__)
+
+# The failed note for a Temporal run whose workflow could not be started.
+START_FAILED_NOTE = "the run could not be handed to the story worker"
 
 
 class Publisher(Protocol):
@@ -78,6 +85,39 @@ def _default_manager() -> RunManager:
 
 def get_run_manager() -> RunManager:
     return _default_manager()
+
+
+@lru_cache
+def _default_temporal_runs() -> TemporalRuns:
+    return TemporalRuns(get_settings())
+
+
+def get_temporal_runs() -> TemporalRuns:
+    """One per process (it holds the describe throttle); connects on first use."""
+    return _default_temporal_runs()
+
+
+Runs = Annotated[TemporalRuns, Depends(get_temporal_runs)]
+
+
+async def begin_run(
+    record: RunRecord, manager: RunManager, background: BackgroundTasks, runs: TemporalRuns
+) -> None:
+    """Run a submitted record on the engine it names (ADR-012 decision 11):
+    a background task in this process, or a workflow on the worker."""
+    if record.engine != "temporal":
+        background.add_task(manager.execute, record)
+        return
+    try:
+        await runs.start(record)
+    except Exception:
+        # A queued Temporal record is never reaped, so it must not stay queued.
+        logger.exception(
+            "run_start_failed", extra={"event": "run_start_failed", "run_id": record.id}
+        )
+        await run_in_threadpool(
+            manager.store.save, record.advance("failed", error=START_FAILED_NOTE)
+        )
 
 
 def get_publisher() -> Publisher:
@@ -153,6 +193,20 @@ def _checkpointed_steps(record: RunRecord, settings: Settings) -> list[str]:
         ):
             steps.extend(sorted(step.name for step in story_dir.iterdir() if step.is_dir()))
     return steps
+
+
+def progress_steps(record: RunRecord, settings: Settings) -> list[str]:
+    """The beads the progress views fill as done.
+
+    A Temporal run's steps happen on the worker, so they are read from its
+    record (ADR-012 decision 6): every bead before the one in flight, as the
+    folder-based view fills them. In-process runs keep the folder-based beads.
+    """
+    if record.engine != "temporal":
+        return _checkpointed_steps(record, settings)
+    if record.current_step in BEADS:
+        return list(BEADS[: BEADS.index(record.current_step)])
+    return list(record.completed_steps)
 
 
 def _staged_story_summary(story_id: str | None, settings: Settings) -> dict[str, object] | None:
@@ -366,6 +420,7 @@ async def start_run(
     settings: WorkshopSettings,
     manager: Manager,
     background: BackgroundTasks,
+    runs: Runs,
     theme: Annotated[str, Form()],
     language: Annotated[str, Form()],
     premise: Annotated[str, Form()] = "",
@@ -391,7 +446,7 @@ async def start_run(
         )
         return templates.TemplateResponse(request, "workshop/dashboard.html", ctx, status_code=422)
     record = await manager.submit(scope.store_token, story_request)
-    background.add_task(manager.execute, record)
+    await begin_run(record, manager, background, runs)
     return RedirectResponse(f"/workshop/runs/{record.id}", status_code=303)
 
 
@@ -412,7 +467,7 @@ async def run_page(
         _base_ctx(
             settings,
             record=record,
-            steps=_checkpointed_steps(record, settings),
+            steps=progress_steps(record, settings),
             live=LIVE_STATES,
             staged_story=staged_story,
             rel_time=_rel_time,
@@ -422,7 +477,7 @@ async def run_page(
 
 @router.get("/runs/{run_id}/progress", response_class=HTMLResponse)
 async def run_progress(
-    request: Request, settings: WorkshopSettings, manager: Manager, run_id: str
+    request: Request, settings: WorkshopSettings, manager: Manager, runs: Runs, run_id: str
 ) -> HTMLResponse:
     scope = await _scope(request, settings)
     if scope is None or not scope.is_operator:
@@ -435,13 +490,15 @@ async def run_progress(
         return record, _staged_story_summary(record.story_id, settings)
 
     record, staged_story = await run_in_threadpool(read_progress)
+    # A Temporal run whose workflow closed without updating it heals here.
+    record = await runs.reconcile(manager.store, record)
     return templates.TemplateResponse(
         request,
         "workshop/_progress.html",
         _base_ctx(
             settings,
             record=record,
-            steps=_checkpointed_steps(record, settings),
+            steps=progress_steps(record, settings),
             live=LIVE_STATES,
             staged_story=staged_story,
         ),
@@ -497,6 +554,7 @@ async def run_again(
     settings: WorkshopSettings,
     manager: Manager,
     background: BackgroundTasks,
+    runs: Runs,
     run_id: str,
 ) -> RedirectResponse:
     scope = await _scope(request, settings)
@@ -506,7 +564,7 @@ async def run_again(
         raise HTTPException(status_code=403)
     record = _record_or_404(manager, scope, run_id)
     new_record = await manager.submit(scope.store_token, record.request)
-    background.add_task(manager.execute, new_record)
+    await begin_run(new_record, manager, background, runs)
     return RedirectResponse(f"/workshop/runs/{new_record.id}", status_code=303)
 
 

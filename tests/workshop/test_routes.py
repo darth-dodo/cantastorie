@@ -26,13 +26,19 @@ import src.api.routes.workshop as workshop_module
 from src.api import auth as auth_mod
 from src.api.auth import SESSION_COOKIE
 from src.api.main import create_app
-from src.api.routes.workshop import TEMPLATES_DIR, get_publisher, get_run_manager
+from src.api.routes.workshop import (
+    TEMPLATES_DIR,
+    get_publisher,
+    get_run_manager,
+    get_temporal_runs,
+)
 from src.config import Settings, get_settings
 from src.observability import timed_step
 from src.pipeline.models import Page, PageAudio, Story
 from src.pipeline.publish import STAGED_PREFIX
 from src.workshop.manager import RunManager
 from src.workshop.records import RunRecord, RunStore, StoryRequest, new_run
+from src.workshop.temporal.runs import NO_WORKFLOW
 from tests.api.clerk_jwt import (
     clerk_settings,
     generate_rsa_keypair,
@@ -41,6 +47,7 @@ from tests.api.clerk_jwt import (
     now,
 )
 from tests.api.streaming_body import ChunkOnlyBody, chunk_only_object
+from tests.workshop.fake_temporal_runs import FakeTemporalRuns
 
 BUCKET = "cantastorie-published"
 PENDING_BUCKET = "cantastorie-pending"
@@ -117,6 +124,7 @@ class _Harness:
         s3: S3Client,
         *,
         configured: bool = True,
+        engine: str = "inprocess",
     ) -> None:
         self.key = generate_rsa_keypair()
         # Route auth.py's JWKS fetch at our local key; reset the module cache.
@@ -134,11 +142,15 @@ class _Harness:
                 content_dir=tmp_path / "content",
             )
         )
+        self.settings = self.settings.model_copy(update={"pipeline_engine": engine})
         self.store = RunStore(self.settings, client=s3)
         self.s3 = s3
         self.published: list[str] = []
+        self.generated: list[str] = []
+        self.runs = FakeTemporalRuns(self.settings)
 
         def fake_generate(request: StoryRequest, settings: Settings, run_id: str) -> str:
+            self.generated.append(run_id)
             story_id = f"{request.theme}-{request.language}-fake0001"
             _stage_fake_story(settings, s3, story_id)
             return f"pending/staged/{story_id}"
@@ -148,6 +160,7 @@ class _Harness:
         app.dependency_overrides[get_settings] = lambda: self.settings
         app.dependency_overrides[get_run_manager] = lambda: self.manager
         app.dependency_overrides[get_publisher] = lambda: self.published.append
+        app.dependency_overrides[get_temporal_runs] = lambda: self.runs
         self.client = TestClient(app, base_url="https://testserver")
 
     def sign_in(self, claims: dict | None = None) -> None:
@@ -1381,3 +1394,272 @@ def test_an_operator_run_carries_theme_premise_and_shape(
     assert run.request.theme == "the_sleepy_sea"
     assert run.request.premise == "a small boat wants to see the moon"
     assert run.request.shape == shape
+
+
+# ---------------------------------------------------------------------------
+# The Temporal engine (ADR-012, move-pipeline-to-temporal task group 4)
+# ---------------------------------------------------------------------------
+
+
+def test_with_the_flag_on_a_run_starts_its_workflow_and_runs_nothing_here(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = _Harness(tmp_path, s3, engine="temporal")
+    harness.sign_in()
+
+    response = harness.client.post(
+        "/workshop/runs", data={"theme": "the_sleepy_sea", "language": "it"}, follow_redirects=False
+    )
+
+    assert response.status_code == 303
+    [record] = harness.store.list_runs()
+    assert record.engine == "temporal"
+    assert record.state == "queued"  # the worker moves it on, not this process
+    assert harness.runs.started == [record.id]
+    assert harness.generated == []
+    assert response.headers["location"] == f"/workshop/runs/{record.id}"
+
+
+def test_with_the_flag_on_running_a_failed_run_again_starts_a_workflow(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = _Harness(tmp_path, s3, engine="temporal")
+    harness.sign_in()
+    failed = new_run("operator", StoryRequest(theme="first_snow", language="it"), engine="temporal")
+    harness.store.save(failed.advance("running").advance("failed", failed_step="narrate"))
+
+    response = harness.client.post(f"/workshop/runs/{failed.id}/again", follow_redirects=False)
+
+    assert response.status_code == 303
+    [again] = [r for r in harness.store.list_runs() if r.id != failed.id]
+    assert again.engine == "temporal"
+    assert harness.runs.started == [again.id]
+    assert harness.generated == []
+
+
+def test_a_start_the_server_refuses_as_already_started_is_success(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = _Harness(tmp_path, s3, engine="temporal")
+    record = new_run("operator", StoryRequest(theme="first_snow", language="it"), engine="temporal")
+    harness.store.save(record)
+
+    asyncio.run(harness.runs.start(record))
+    asyncio.run(harness.runs.start(record))  # a second web instance
+
+    assert harness.runs.started == [record.id]
+
+
+def test_a_workflow_that_cannot_start_leaves_the_run_failed_not_queued(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    """A queued Temporal record is never reaped, so a start that failed must
+    not leave one blocking the family's one-run-at-a-time cap."""
+    harness = _Harness(tmp_path, s3, engine="temporal")
+    harness.runs.start_error = RuntimeError("Temporal unreachable")
+    harness.sign_in()
+
+    response = harness.client.post(
+        "/workshop/runs", data={"theme": "the_sleepy_sea", "language": "it"}, follow_redirects=False
+    )
+
+    assert response.status_code == 303
+    [record] = harness.store.list_runs()
+    assert record.state == "failed"
+    assert record.engine == "temporal"
+    assert harness.generated == []
+
+
+def test_turning_the_flag_off_leaves_a_live_temporal_run_on_the_worker(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = _Harness(tmp_path, s3, engine="inprocess")
+    harness.sign_in()
+    on_worker = new_run(
+        "operator", StoryRequest(theme="first_snow", language="it"), engine="temporal"
+    ).advance("running")
+    harness.store.save(on_worker)
+
+    harness.client.post(
+        "/workshop/runs", data={"theme": "the_sleepy_sea", "language": "it"}, follow_redirects=False
+    )
+    harness.client.get(f"/workshop/runs/{on_worker.id}/progress")
+
+    [new] = [r for r in harness.store.list_runs() if r.id != on_worker.id]
+    assert new.engine == "inprocess"
+    assert new.state == "staged"  # ran here, as before
+    assert harness.generated == [new.id]  # the live Temporal run was not run here
+    assert harness.runs.started == []
+    reloaded = harness.store.load("operator", on_worker.id)
+    assert reloaded is not None
+    assert reloaded.state == "running"
+
+
+def _temporal_run(*steps: str) -> RunRecord:
+    """A running Temporal record whose activities have entered these beads."""
+    record = new_run(
+        "operator", StoryRequest(theme="first_snow", language="it"), engine="temporal"
+    ).advance("running")
+    for step in steps:
+        record = record.at_step(step)
+    return record
+
+
+def _bead_states(html: str) -> dict[str, str]:
+    return {
+        label: state
+        for state, label in re.findall(r'ws-bead-label ws-bead-label--(\w+)">(\w+)<', html)
+    }
+
+
+def test_a_temporal_run_in_narrate_shows_write_and_safety_done_and_narrate_current(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    """The beads come from the record, not the web container's disk: a folder
+    left there for a later step is ignored."""
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write", "safety", "narrate")
+    harness.store.save(record)
+    (harness.settings.content_dir / "first_snow-it-abc" / "illustrate").mkdir(parents=True)
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    beads = _bead_states(fragment.text)
+    assert beads["write"] == "done"
+    assert beads["safety"] == "done"
+    assert beads["narrate"] == "current"
+    assert beads["illustrate"] == "future"
+    assert "Narrating the pages" in fragment.text
+    page = harness.client.get(f"/workshop/runs/{record.id}")
+    assert _bead_states(page.text)["narrate"] == "current"
+
+
+def test_a_temporal_run_in_revise_shows_revise_current(tmp_path: Path, s3: S3Client) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write", "safety", "revise")
+    harness.store.save(record)
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert _bead_states(fragment.text)["revise"] == "current"
+    assert "Softening for bedtime" in fragment.text
+
+
+def test_a_failed_temporal_run_names_the_step_it_failed_in(tmp_path: Path, s3: S3Client) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write", "safety", "narrate").advance(
+        "failed", error="narrate gave up", failed_step="narrate"
+    )
+    harness.store.save(record)
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert "The run rested at narrate" in fragment.text
+    assert _rest_bead(fragment.text) == ["narrate"]
+
+
+def test_a_queued_temporal_run_with_no_worker_shows_it_waiting(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = new_run("operator", StoryRequest(theme="first_snow", language="it"), engine="temporal")
+    harness.store.save(record)
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert "In the queue" in fragment.text
+    assert "hx-get" in fragment.text  # still waiting for a worker
+    assert harness.runs.described == [record.id]
+    reloaded = harness.store.load("operator", record.id)
+    assert reloaded is not None
+    assert reloaded.state == "queued"
+
+
+@pytest.mark.parametrize("closed", ["failed", "timed out", "terminated", "cancelled"])
+def test_a_closed_workflow_marks_its_running_record_failed_on_the_next_read(
+    tmp_path: Path, s3: S3Client, closed: str
+) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write", "safety", "narrate", "illustrate")
+    harness.store.save(record)
+    harness.runs.closed[record.id] = closed
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    reloaded = harness.store.load("operator", record.id)
+    assert reloaded is not None
+    assert reloaded.state == "failed"
+    assert reloaded.failed_step == "illustrate"
+    assert closed in (reloaded.error or "")
+    assert "The run rested at illustrate" in fragment.text
+    assert "hx-get" not in fragment.text
+
+
+def test_a_queued_run_with_no_workflow_is_marked_failed_once_past_the_grace(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    # The web died after saving the record and before starting its workflow:
+    # left queued, it would hold the family's one active run forever.
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    old = new_run("operator", StoryRequest(theme="first_snow", language="it"), engine="temporal")
+    old = old.model_copy(update={"updated_at": datetime.now(UTC) - timedelta(minutes=5)})
+    fresh = new_run("operator", StoryRequest(theme="first_snow", language="it"), engine="temporal")
+    for record in (old, fresh):
+        harness.store.save(record)
+        harness.runs.closed[record.id] = NO_WORKFLOW
+
+    harness.client.get(f"/workshop/runs/{old.id}/progress")
+    harness.client.get(f"/workshop/runs/{fresh.id}/progress")
+
+    reloaded_old = harness.store.load("operator", old.id)
+    reloaded_fresh = harness.store.load("operator", fresh.id)
+    assert reloaded_old is not None and reloaded_old.state == "failed"
+    assert "no workflow" in (reloaded_old.error or "")
+    # Within the grace its start may still be on its way: left queued.
+    assert reloaded_fresh is not None and reloaded_fresh.state == "queued"
+
+
+def test_the_workflow_is_described_at_most_once_per_reap_interval(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write")
+    harness.store.save(record)
+
+    for _ in range(3):
+        harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert harness.runs.described == [record.id]
+
+
+def test_an_unreachable_temporal_does_not_break_the_progress_poll(
+    tmp_path: Path, s3: S3Client
+) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = _temporal_run("write")
+    harness.store.save(record)
+    harness.runs.describe_error = RuntimeError("Temporal unreachable")
+
+    fragment = harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert fragment.status_code == 200
+    assert 'data-state="running"' in fragment.text
+
+
+def test_an_in_process_run_is_never_described(tmp_path: Path, s3: S3Client) -> None:
+    harness = _Harness(tmp_path, s3)
+    harness.sign_in()
+    record = new_run("operator", StoryRequest(theme="first_snow", language="it")).advance("running")
+    harness.store.save(record)
+
+    harness.client.get(f"/workshop/runs/{record.id}/progress")
+
+    assert harness.runs.described == []
