@@ -336,6 +336,19 @@ def init_observability(settings: Settings) -> None:
         os.environ.pop("LANGSMITH_API_KEY", None)
 
 
+def redact_event(event: Any, _hint: Any = None) -> Any:
+    """Sentry before_send: hash family tokens in the request URL and in
+    exception messages (botocore quotes the object URL it was fetching)."""
+    request = event.get("request") or {}
+    for field in ("url", "query_string"):
+        if isinstance(request.get(field), str):
+            request[field] = redact_family_tokens(request[field])
+    for exc in (event.get("exception") or {}).get("values") or []:
+        if isinstance(exc.get("value"), str):
+            exc["value"] = redact_family_tokens(exc["value"])
+    return event
+
+
 def init_error_monitoring(settings: Settings) -> None:
     dsn = settings.sentry_dsn.get_secret_value()
     if not dsn:
@@ -351,6 +364,7 @@ def init_error_monitoring(settings: Settings) -> None:
         send_default_pii=False,
         max_request_body_size="never",
         include_local_variables=False,
+        before_send=redact_event,
         # Log records become breadcrumbs only, never events: every failure path
         # already calls capture_exception, so the logger.exception beside it
         # must not file a second Sentry event (B6, AI-485).

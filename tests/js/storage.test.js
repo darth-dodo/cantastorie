@@ -85,4 +85,16 @@ describe("progress persistence", () => {
     expect(restored.resumeOpen).toBe(false);
     expect(restored.audioError).toBe(false);
   });
+
+  it("keeps which story the progress belongs to", () => {
+    const storage = memStorage();
+    save({ screen: "shelf", page: 3, choices: [], storyId: "x/story.json" }, storage);
+    expect(load(storage).storyId).toBe("x/story.json");
+  });
+
+  it("a story closed on its end screen has nothing to resume", () => {
+    const storage = memStorage();
+    save({ screen: "end", page: 9, choices: [1], storyId: "x/story.json" }, storage);
+    expect(load(storage)).toMatchObject({ page: 0, choices: [] });
+  });
 });

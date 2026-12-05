@@ -40,8 +40,14 @@
           headers: { "Content-Type": "application/json" },
           body: "{}",
         });
-        if (response.ok) window.location.reload();
-        else revealFallback();
+        if (response.ok) {
+          // The cached session JWT predates the token: refresh it so the
+          // reload carries family_token instead of landing on onboarding again.
+          if (window.Clerk.session) {
+            await window.Clerk.session.getToken({ skipCache: true }).catch(function () {});
+          }
+          window.location.reload();
+        } else revealFallback();
       } catch (error) {
         revealFallback();
       }

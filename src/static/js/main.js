@@ -371,6 +371,7 @@ export async function init(
       if (superseded()) return;
       activeStory = loaded;
       activePristinePages = loaded.pages;
+      store.selectStory(entry.story);
       // A save left mid-branch replays here: fold the recorded picks over the
       // loaded story so the arm the child chose is back on the played path
       // BEFORE playback.openStory runs — its unfinished check (page <
@@ -387,6 +388,7 @@ export async function init(
     activeStory = null;
     activePristinePages = null;
     playback.clearStory();
+    store.selectStory(entry?.id ?? null);
     store.openStory({ pageCount: PAGE_COUNT, choicePage: CHOICE_PAGE });
   }
 

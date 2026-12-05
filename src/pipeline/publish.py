@@ -141,6 +141,27 @@ class StagedContentChangedError(Exception):
     """The staged story no longer matches the bytes its reviewer saw (H1)."""
 
 
+class IncompleteStagedStoryError(ValueError):
+    """The staged story.json names a file that was never staged: publishing it
+    would ship a story whose pages fail to load."""
+
+
+def _referenced_files(story: Story) -> set[str]:
+    """Every asset file name a story.json points at, relative to its folder."""
+    files = {story.cover} if story.cover else set()
+    for page in story.pages:
+        if page.audio:
+            files.add(page.audio.file)
+        if page.image:
+            files.add(page.image)
+        for option in page.choice.options if page.choice else []:
+            if option.card_image:
+                files.add(option.card_image)
+            if option.audio:
+                files.add(option.audio.file)
+    return files
+
+
 def _staged_digest(story_bytes: bytes, assets: Iterable[tuple[str, str]]) -> str:
     """Fingerprint of a staged story: its story.json bytes plus every staged
     asset's name and ETag, in name order. Any changed text, swapped picture or
@@ -485,12 +506,6 @@ def stage_story(
     bucket = settings.pending_bucket
     prefix = f"{STAGED_PREFIX}/{assembled.story.id}"
     delete_staged_story(assembled.story.id, settings, client=client)
-    client.put_object(
-        Bucket=bucket,
-        Key=f"{prefix}/{STORY_FILE}",
-        Body=_story_json_bytes(assembled.story),
-        ContentType="application/json",
-    )
     for name, source in assembled.assets.items():
         client.put_object(
             Bucket=bucket,
@@ -498,6 +513,13 @@ def stage_story(
             Body=source.read_bytes(),
             ContentType=_content_type(name),
         )
+    # Last, so a staging cut short leaves no story.json pointing at missing files.
+    client.put_object(
+        Bucket=bucket,
+        Key=f"{prefix}/{STORY_FILE}",
+        Body=_story_json_bytes(assembled.story),
+        ContentType="application/json",
+    )
     return prefix
 
 
@@ -546,6 +568,11 @@ def publish_story(
         raise ValueError(f"Staged story id {story.id!r} does not match requested id {story_id!r}")
     language = story.language
     staged_assets = _staged_assets(client, pending_bucket, story_id)
+    missing = _referenced_files(story) - {name for _, name, _ in staged_assets}
+    if missing:
+        raise IncompleteStagedStoryError(
+            f"Staged story {story_id!r} is missing {', '.join(sorted(missing))}"
+        )
     if expected_digest is not None and expected_digest != _staged_digest(
         story_bytes, ((name, etag) for _, name, etag in staged_assets)
     ):

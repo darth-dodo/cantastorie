@@ -445,10 +445,10 @@ def test_reaped_runs_and_boot_resume_are_logged(
     s3: S3Client, tmp_path: Path, info_logs: pytest.LogCaptureFixture
 ) -> None:
     settings = _settings(tmp_path).model_copy(update={"run_stale_after_seconds": -1})
-    manager = RunManager(
-        RunStore(settings, client=s3), settings, generate=lambda r, s, run_id: "pending/staged/x"
-    )
-    record = asyncio.run(manager.submit(FAMILY, REQUEST))
+    store = RunStore(settings, client=s3)
+    record = asyncio.run(RunManager(store, settings).submit(FAMILY, REQUEST))
+    # A fresh manager is the restarted process: it does not own the old run.
+    manager = RunManager(store, settings, generate=lambda r, s, run_id: "pending/staged/x")
 
     asyncio.run(main_module._reap_and_resume(manager))
 
@@ -610,3 +610,16 @@ def test_a_content_rules_violation_logs_rule_names_without_a_traceback(
     assert failed.failure_count == 1  # type: ignore[attr-defined]
     assert failed.exc_info is None
     _scan_for(SENTINEL, info_logs)
+
+
+def test_sentry_events_carry_no_family_token() -> None:
+    token = "cd" * 16
+    event = {
+        "request": {"url": f"https://app.example/published/families/{token}/en/manifest.json"},
+        "exception": {"values": [{"value": f'Read timeout on "https://r2/b/families/{token}/x"'}]},
+    }
+
+    redacted = observability.redact_event(event)
+
+    assert token not in str(redacted)
+    assert family_hash(token) in redacted["request"]["url"]

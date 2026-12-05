@@ -20,6 +20,7 @@ const storyFixture = JSON.parse(
 );
 
 const manifestFetch = async () => ({ ok: true, json: async () => manifest });
+const DEV_BRANCHING = "/static/content/it/stories/dev-branching/story.json";
 
 // The full dev content tree: manifest, story.json, and byte assets.
 const routedFetch = async (url) => {
@@ -289,7 +290,7 @@ describe("resume across a branch (AI-428)", () => {
     // Screen rests on the shelf so the cover is tappable — the reopen path.
     localStorage.setItem(
       "cantastorie-shell",
-      JSON.stringify({ screen: "shelf", page: 7, choices: [1] }),
+      JSON.stringify({ screen: "shelf", page: 7, choices: [1], storyId: DEV_BRANCHING }),
     );
     document.body.innerHTML = '<main id="app"></main>';
     running = await init(document, { fetchFn: branchingFetch, engine: fakeEngine() });
@@ -314,7 +315,7 @@ describe("resume across a branch (AI-428)", () => {
     // Option index 5 does not exist on the choice page: a republished story.
     localStorage.setItem(
       "cantastorie-shell",
-      JSON.stringify({ screen: "shelf", page: 7, choices: [5] }),
+      JSON.stringify({ screen: "shelf", page: 7, choices: [5], storyId: DEV_BRANCHING }),
     );
     document.body.innerHTML = '<main id="app"></main>';
     running = await init(document, { fetchFn: branchingFetch, engine: fakeEngine() });
@@ -326,6 +327,28 @@ describe("resume across a branch (AI-428)", () => {
     expect(running.store.state.resumeOpen).toBe(false);
     expect(running.store.state.page).toBe(0);
     expect(running.store.state.choices).toEqual([]);
+  });
+});
+
+describe("resume belongs to one story", () => {
+  it("a page saved in one story is not offered as a resume in another", async () => {
+    localStorage.setItem(
+      "cantastorie-shell",
+      JSON.stringify({
+        screen: "shelf",
+        page: 4,
+        choices: [],
+        storyId: "/static/content/it/stories/la-barchetta-e-la-luna/story.json",
+      }),
+    );
+    document.body.innerHTML = '<main id="app"></main>';
+    running = await init(document, { fetchFn: routedFetch, engine: fakeEngine() });
+
+    [...document.querySelectorAll(".shelf .cover")].at(-1).click(); // dev-branching
+    await vi.waitFor(() => expect(running.store.state.screen).toBe("player"));
+
+    expect(running.store.state.resumeOpen).toBe(false);
+    expect(running.store.state.page).toBe(0);
   });
 });
 
@@ -378,7 +401,7 @@ describe("resume across two branch points (M28, AI-494)", () => {
     // Left on a1 (index 2 of p1, p2, a1, a2) after picking arm a.
     localStorage.setItem(
       "cantastorie-shell",
-      JSON.stringify({ screen: "shelf", page: 2, choices: [0] }),
+      JSON.stringify({ screen: "shelf", page: 2, choices: [0], storyId: DEV_BRANCHING }),
     );
     document.body.innerHTML = '<main id="app"></main>';
     running = await init(document, { fetchFn: twoBranchFetch, engine: fakeEngine() });
@@ -407,7 +430,7 @@ describe("resume across two branch points (M28, AI-494)", () => {
     // Left on a1 after picking arm a: the resume replay rebuilds p1, p2, a1, a2.
     localStorage.setItem(
       "cantastorie-shell",
-      JSON.stringify({ screen: "shelf", page: 2, choices: [0] }),
+      JSON.stringify({ screen: "shelf", page: 2, choices: [0], storyId: DEV_BRANCHING }),
     );
     document.body.innerHTML = '<main id="app"></main>';
     running = await init(document, { fetchFn: twoBranchFetch, engine: fakeEngine() });
@@ -461,7 +484,9 @@ describe("replaying a branch in the same session (AI-482)", () => {
   async function openFresh() {
     branchingCover().click();
     await vi.waitFor(() => expect(running.store.state.screen).toBe("player"));
-    if (running.store.state.resumeOpen) running.store.resumeRestart();
+    if (running.store.state.resumeOpen) {
+      document.querySelector('.overlay .option[aria-label="Start over"]').click();
+    }
     expect(running.store.state.page).toBe(0);
   }
 
@@ -496,7 +521,7 @@ describe("replaying a branch in the same session (AI-482)", () => {
   it("a resumed branched save, reopened again, never appends its arm twice", async () => {
     localStorage.setItem(
       "cantastorie-shell",
-      JSON.stringify({ screen: "shelf", page: 7, choices: [1] }),
+      JSON.stringify({ screen: "shelf", page: 7, choices: [1], storyId: DEV_BRANCHING }),
     );
     document.body.innerHTML = '<main id="app"></main>';
     running = await init(document, { fetchFn: branchingFetch, engine: fakeEngine() });
@@ -973,7 +998,7 @@ describe("a network that never answers (B8, AI-473)", () => {
       readFileSync("src/static/content/it/stories/dev-branching/story.json", "utf-8"),
     );
     // A save left mid-arm-b, so each open would fold the pick over loaded.pages.
-    localStorage.setItem("cantastorie-shell", JSON.stringify({ screen: "shelf", page: 7, choices: [1] }));
+    localStorage.setItem("cantastorie-shell", JSON.stringify({ screen: "shelf", page: 7, choices: [1], storyId: DEV_BRANCHING }));
     let release;
     const gate = new Promise((resolve) => {
       release = resolve;

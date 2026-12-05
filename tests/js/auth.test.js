@@ -68,6 +68,18 @@ describe("auth.js", () => {
     expect(reload).toHaveBeenCalled();
   });
 
+  it("refreshes the session token after provisioning, before the reload", async () => {
+    const order = [];
+    const reload = vi.fn(() => order.push("reload"));
+    Object.defineProperty(window, "location", { value: { reload }, writable: true });
+    mountDom("<p data-parent-onboarding></p>", "parent");
+    const getToken = vi.fn(async () => order.push("getToken"));
+    fakeClerk({ session: { getToken } });
+    await loadAuth();
+    expect(getToken).toHaveBeenCalledWith({ skipCache: true });
+    expect(order).toEqual(["getToken", "reload"]);
+  });
+
   it("reveals the fallback when Clerk.load fails", async () => {
     mountDom('<p data-signin-fallback hidden></p><div data-clerk-mount></div>', "workshop");
     fakeClerk({ load: vi.fn().mockRejectedValue(new Error("down")) });
