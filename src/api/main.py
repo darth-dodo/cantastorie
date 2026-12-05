@@ -26,7 +26,12 @@ from src.api.routes.workshop import get_run_manager
 from src.api.routes.workshop import router as workshop_router
 from src.api.security import CrossOriginWriteGuard, SecurityHeadersMiddleware, SecurityPolicy
 from src.config import get_settings
-from src.observability import configure_logging, init_error_monitoring, init_observability
+from src.observability import (
+    configure_logging,
+    init_error_monitoring,
+    init_observability,
+    redact_family_tokens,
+)
 from src.workshop.manager import RunManager
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -148,7 +153,7 @@ def create_app() -> FastAPI:
         logger.exception(
             "unhandled_error",
             exc_info=exc,
-            extra={"event": "unhandled_error", "path": request.url.path},
+            extra={"event": "unhandled_error", "path": redact_family_tokens(request.url.path)},
         )
         sentry_sdk.capture_exception(exc)
         response = PlainTextResponse("Internal Server Error", status_code=500)

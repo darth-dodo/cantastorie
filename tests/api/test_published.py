@@ -1,12 +1,13 @@
 """The unauthenticated /published/{path} proxy (H7, AI-471)."""
 
 import asyncio
+import logging
 from collections.abc import Iterator
 from urllib.parse import unquote
 
 import boto3
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from fastapi.testclient import TestClient
 from moto import mock_aws
 from mypy_boto3_s3 import S3Client
@@ -216,3 +217,20 @@ def test_a_non_client_error_is_not_swallowed(monkeypatch: pytest.MonkeyPatch) ->
 
     with pytest.raises(RuntimeError, match="boom"):
         TestClient(app).get("/published/en/manifest.json")
+
+
+def test_a_network_error_is_a_503_that_never_logs_the_token(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    token = "ab" * 16
+    error = EndpointConnectionError(endpoint_url=f"https://r2.example/b/published/families/{token}")
+    settings = _stub(monkeypatch, _Client(error))
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+
+    with caplog.at_level(logging.WARNING):
+        r = TestClient(app).get(f"/published/families/{token}/en/manifest.json")
+
+    assert r.status_code == 503
+    assert token not in caplog.text
+    assert "published_proxy_error" in caplog.text

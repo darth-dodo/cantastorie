@@ -17,7 +17,7 @@ import logging
 import re
 from typing import Annotated
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
@@ -69,6 +69,12 @@ def published_asset(
         if code not in {"NoSuchKey", "404"}:
             logger.warning("published_proxy_error", extra=_log_fields(path, code or "error"))
         raise HTTPException(status_code=404) from exc
+    except BotoCoreError as exc:
+        # A timeout or dropped connection: answered here, because botocore's
+        # message carries the full object URL, family token included, and a
+        # 500 would put it in uvicorn's traceback and in Sentry.
+        logger.warning("published_proxy_error", extra=_log_fields(path, type(exc).__name__))
+        raise HTTPException(status_code=503) from None
 
     upstream = {"Cache-Control": response.get("CacheControl"), "ETag": response.get("ETag")}
     headers = {name: str(value) for name, value in upstream.items() if value is not None}
