@@ -24,9 +24,12 @@ export function load(storage = globalThis.localStorage) {
     // from the reopened story's own config) instead of trusted from disk.
     // Normalizing here, rather than in save(), also cleans up bad/older
     // payloads on the way in, regardless of which version wrote them.
-    const page = Number.isInteger(saved.page) && saved.page > 0 ? saved.page : 0;
-    const choices = Array.isArray(saved.choices) ? saved.choices : [];
-    return { ...initialState(), page, choices };
+    // A story closed on its end screen is finished: nothing to resume.
+    const finished = saved.screen === "end";
+    const page = !finished && Number.isInteger(saved.page) && saved.page > 0 ? saved.page : 0;
+    const choices = !finished && Array.isArray(saved.choices) ? saved.choices : [];
+    const storyId = typeof saved.storyId === "string" ? saved.storyId : null;
+    return { ...initialState(), page, choices, storyId };
   } catch {
     return null;
   }

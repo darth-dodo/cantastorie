@@ -41,11 +41,24 @@ describe("story state machine", () => {
     expect(zero.state.choices).toEqual([0]);
   });
 
-  it("leaving, replaying, or restarting a story clears recorded choices", () => {
-    const exiting = createStore({ screen: "player", page: 3, choices: [1] });
+  it("leaving a story keeps its page and picks for the resume offer", () => {
+    const exiting = createStore({ screen: "player", page: 7, choices: [1] });
     exiting.exitStory();
-    expect(exiting.state.choices).toEqual([]);
+    expect(exiting.state.page).toBe(7);
+    expect(exiting.state.choices).toEqual([1]);
+  });
 
+  it("opening a different story drops the other story's progress", () => {
+    const store = createStore({ storyId: "a/story.json", page: 4, choices: [1] });
+    store.selectStory("a/story.json");
+    expect(store.state.page).toBe(4);
+    store.selectStory("b/story.json");
+    expect(store.state).toMatchObject({ storyId: "b/story.json", page: 0, choices: [] });
+    store.openStory({ pageCount: 8, choicePage: null });
+    expect(store.state.resumeOpen).toBe(false);
+  });
+
+  it("replaying or restarting a story clears recorded choices", () => {
     const replaying = createStore({ screen: "end", page: PAGE_COUNT - 1, choices: [0, 1] });
     replaying.replay();
     expect(replaying.state.choices).toEqual([]);

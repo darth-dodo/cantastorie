@@ -11,6 +11,7 @@ export function initialState() {
     playing: true,
     choiceOpen: false,
     resumeOpen: false,
+    storyId: null, // the story `page` and `choices` belong to (its story.json URL)
     choices: [], // option indices picked at each choice page, in order (AI-428)
     audioError: false, // narration failed to load; the sleeping bird holds the stage
     // The open story's shape; a loaded story.json reconfigures both on
@@ -39,6 +40,13 @@ export function createStore(saved = null) {
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
+    },
+
+    // A cover was tapped: saved progress belongs to one story, so another
+    // story's page and picks are dropped before they can be resumed.
+    selectStory(storyId) {
+      if (state.storyId === storyId) return;
+      set({ storyId, page: 0, choices: [] });
     },
 
     // A cover was tapped. A story left unfinished offers the resume choice.
@@ -149,8 +157,9 @@ export function createStore(saved = null) {
     },
 
     exitStory() {
-      // Page is kept: reopening offers "Continuiamo o ricominciamo?"
-      set({ screen: "shelf", playing: false, choiceOpen: false, resumeOpen: false, choices: [], audioError: false });
+      // Page and picks are kept: reopening replays the picks and offers
+      // "Continuiamo o ricominciamo?" on the same page.
+      set({ screen: "shelf", playing: false, choiceOpen: false, resumeOpen: false, audioError: false });
     },
 
     resumeContinue() {
