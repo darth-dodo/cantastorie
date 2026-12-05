@@ -1,7 +1,7 @@
 # Cantastorie Makefile
 # Usage: make [target]
 
-.PHONY: install install-hooks dev dev-css build-css test test-js test-js-watch test-cov lint lint-fix format format-check typecheck check pre-commit pre-commit-update clean clean-all help
+.PHONY: install install-hooks dev dev-worker dev-css build-css test test-js test-js-watch test-cov lint lint-fix format format-check typecheck check pre-commit pre-commit-update clean clean-all help
 .DEFAULT_GOAL := help
 
 # =============================================================================
@@ -22,6 +22,15 @@ install-hooks: ## Install pre-commit hooks
 
 dev: ## Run the FastAPI app at http://localhost:8000
 	uv run uvicorn src.api.main:app --reload --port 8000
+
+# The temporal CLI (brew install temporal); override with TEMPORAL=/path/to/temporal.
+TEMPORAL ?= temporal
+
+dev-worker: ## Run a Temporal dev server (UI at :8233) and the story run worker
+	@$(TEMPORAL) server start-dev & trap 'kill $$!' EXIT; \
+	until nc -z localhost 7233 >/dev/null 2>&1; do sleep 0.5; done; \
+	PIPELINE_ENGINE=temporal TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default \
+	TEMPORAL_API_KEY=local-dev-server PYTHONUNBUFFERED=1 uv run python -m src.workshop.worker
 
 dev-css: ## Watch and compile Tailwind CSS
 	npx @tailwindcss/cli -i ./src/static/css/input.css -o ./src/static/css/output.css --watch
