@@ -7,10 +7,11 @@ workshop does not exist); a signed-in operator (Clerk `public_metadata.role ==
 soon" page. Every request resolves a WorkshopScope from the verified JWT, and
 store partitioning threads through `scope.store_token`.
 
-Runs execute through the RunManager as FastAPI background tasks — in-process,
-one at a time, durable in R2 before the first step (src/workshop/manager.py).
-Progress is read from the run record plus the working folder's checkpoint
-dirs; there is no parallel status store. Publish calls the pipeline's publish
+Runs execute on the engine their record names (ADR-012): in-process through
+the RunManager as FastAPI background tasks (src/workshop/manager.py), or as a
+Temporal workflow on the worker (src/workshop/temporal/runs.py). Progress is
+read from the run record, plus the working folder's checkpoint dirs for
+in-process runs; there is no parallel status store. Publish calls the pipeline's publish
 step, which remains the only writer to published/.
 """
 
